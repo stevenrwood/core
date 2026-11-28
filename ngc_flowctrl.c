@@ -32,6 +32,8 @@
 #include "errors.h"
 #include "ngc_expr.h"
 #include "ngc_params.h"
+#include "ngc_flowctrl.h"
+#include "strutils.h"
 #include "stream_file.h"
 //#include "string_registers.h"
 
@@ -65,6 +67,7 @@ typedef struct ngc_sub {
     vfs_file_t *file;
     size_t file_pos;
     line_number_t line_number;
+    on_endsub_ptr callback;
     struct ngc_sub *next;
 } ngc_sub_t;
 
@@ -233,12 +236,11 @@ FLASHMEM static ngc_sub_t *add_sub (uint32_t o_label, line_number_t line_number,
 {
     ngc_sub_t *sub;
 
-    if((sub = malloc(sizeof(ngc_sub_t))) != NULL) {
+    if((sub = calloc(1, sizeof(ngc_sub_t))) != NULL) {
         sub->o_label = o_label;
         sub->file = file;
         sub->line_number = line_number;
         sub->file_pos = vfs_tell(file);
-        sub->next = NULL;
         if(subs == NULL)
             subs = sub;
         else {
@@ -252,6 +254,31 @@ FLASHMEM static ngc_sub_t *add_sub (uint32_t o_label, line_number_t line_number,
     return sub;
 }
 
+FLASHMEM static ngc_sub_t *sub_get (uint32_t o_label)
+{
+    ngc_sub_t *sub;
+
+    if((sub = subs)) do {
+        if(sub->o_label == o_label && sub->file == hal.stream.file)
+            break;
+    } while((sub = sub->next));
+
+    return sub;
+}
+
+FLASHMEM static ngc_sub_t *ns_running (void)
+{
+    ngc_sub_t *sub;
+    uint32_t o_label = 0;
+
+    if((sub = subs)) do {
+        if(sub->file == hal.stream.file && sub->o_label > NGC_MAX_PARAM_ID)
+            o_label = sub->o_label;
+    } while(o_label == 0 && (sub = sub->next));
+
+    return sub;
+}
+
 FLASHMEM static void clear_subs (vfs_file_t *file)
 {
     ngc_sub_t *current = subs, *prev = NULL, *next;
@@ -259,8 +286,11 @@ FLASHMEM static void clear_subs (vfs_file_t *file)
     subs = NULL;
 
     while(current) {
+
         next = current->next;
         if(file == NULL || file == current->file) {
+            if(current->callback)
+                current->callback(current->o_label, false);
             free(current);
             if(prev)
                 prev->next = next;
@@ -303,12 +333,19 @@ FLASHMEM static bool stack_pull (void)
     return ok;
 }
 
-FLASHMEM static void stack_unwind_sub (uint32_t o_label)
+FLASHMEM static bool stack_unwind (uint32_t o_label)
 {
-    while(stack_idx >= 0 && stack[stack_idx].o_label != o_label)
-        stack_pull();
+    while(stack_idx >= 0 && o_label != stack[stack_idx].o_label && stack_pull());
 
-    if(stack_idx >= 0) {
+    return stack_idx >= 0;
+}
+
+FLASHMEM static void stack_unwind_sub (uint32_t o_label, bool success)
+{
+    if(stack_unwind(o_label)) {
+
+        on_endsub_ptr callback = stack[stack_idx].sub->callback;
+
         if(o_label > NGC_MAX_PARAM_ID) {
             uint32_t count = 0;
             if(stack[stack_idx].sub == get_refcount(&count) && count == 1)
@@ -319,12 +356,29 @@ FLASHMEM static void stack_unwind_sub (uint32_t o_label)
             stream_reposition(stack[stack_idx].file, stack[stack_idx].file_pos, stack[stack_idx].line_number);
 
         stack_pull();
+
+        if(callback)
+            callback(o_label, success);
     }
 
     exec_sub = stack_idx >= 0 ? stack[stack_idx].sub : NULL;
 }
 
 // Public functions
+
+bool ngc_flowctrl_on_endsub_callback (uint32_t o_label, on_endsub_ptr callback)
+{
+    ngc_sub_t *sub = subs;
+
+    if((sub = subs)) do {
+        if(sub->o_label == o_label) {
+            sub->callback = callback;
+            break;
+        }
+    } while((sub = sub->next));
+
+    return sub && sub->callback == callback;
+}
 
 FLASHMEM void ngc_flowctrl_unwind_stack (vfs_file_t *file)
 {
@@ -402,12 +456,12 @@ FLASHMEM static status_code_t onNamedSubError (status_code_t status)
                 char *name, msg[100];
                 closing = true;
                 if((name = ngc_string_param_get((ngc_string_id_t)o_label))) {
-                    sprintf(msg, "error %d in named sub %s.macro", (uint8_t)status, name);
-                    report_message(msg, Message_Warning);
+                    int len = snprintf(msg, sizeof(msg) - 10, "error %d in named sub %s", (uint8_t)status, name);
+                    report_message(strcat(msg, len >= sizeof(msg) - 11 ? "*.macro" : ".macro)"), Message_Warning);
                 }
             }
 
-            stack_unwind_sub(o_label);
+            stack_unwind_sub(o_label, false);
             status = grbl.report.status_message(status);
         }
 
@@ -420,12 +474,14 @@ FLASHMEM static status_code_t onNamedSubError (status_code_t status)
 
 FLASHMEM static status_code_t onNamedSubEOF (vfs_file_t *file, status_code_t status)
 {
-    if(stack_idx >= 0 && stack[stack_idx].file == file) {
-        stream_redirect_close(stack[stack_idx].file);
-        ngc_flowctrl_unwind_stack(stack[stack_idx].file);
+    bool skipping = stack_idx != -1 && stack[stack_idx].skip;
+
+    if(stack_idx == -1 || stack[stack_idx].file == file) {
+        stream_redirect_close(file);
+        ngc_flowctrl_unwind_stack(file);
     }
 
-    return status;
+    return skipping ? Status_FlowControlSyntaxError : (subs ? status : Status_Handled);
 }
 
 FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number, char *line, uint_fast8_t *pos, bool *skip)
@@ -576,8 +632,7 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
         case NGCFlowCtrl_Break:
             if(hal.stream.file) {
                 if(!skipping) {
-                    while(o_label != stack[stack_idx].o_label && stack_pull());
-                    last_op = stack_idx >= 0 ? stack[stack_idx].operation : NGCFlowCtrl_NoOp;
+                    last_op = stack_unwind(o_label) ? stack[stack_idx].operation : NGCFlowCtrl_NoOp;
                     if(last_op == NGCFlowCtrl_Do || last_op == NGCFlowCtrl_While || last_op == NGCFlowCtrl_Repeat) {
                         if(o_label == stack[stack_idx].o_label) {
                             stack[stack_idx].repeats = 0;
@@ -593,8 +648,7 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
         case NGCFlowCtrl_Continue:
             if(hal.stream.file) {
                 if(!skipping) {
-                    while(o_label != stack[stack_idx].o_label && stack_pull());
-                    if(stack_idx >= 0 && o_label == stack[stack_idx].o_label) switch(stack[stack_idx].operation) {
+                    if(stack_unwind(o_label)) switch(stack[stack_idx].operation) {
 
                         case NGCFlowCtrl_Repeat:
                             if(stack[stack_idx].repeats && --stack[stack_idx].repeats)
@@ -611,15 +665,8 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
                             {
                                 uint_fast8_t pos = 0;
                                 if(!stack[stack_idx].skip && (status = ngc_eval_expression(stack[stack_idx].expr, &pos, &value)) == Status_OK) {
-                                    if(!(stack[stack_idx].skip = value == 0))
+                                    if(!(stack[stack_idx].skip = value == 0.0f))
                                         stream_reposition(stack[stack_idx].file, stack[stack_idx].file_pos, stack[stack_idx].line_number);
-                                }
-                                if(stack[stack_idx].skip) {
-                                    if(stack[stack_idx].expr) {
-                                        free(stack[stack_idx].expr);
-                                        stack[stack_idx].expr = NULL;
-                                    }
-                                    stack_pull();
                                 }
                             }
                             break;
@@ -635,28 +682,21 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
             break;
 
         case NGCFlowCtrl_RaiseAlarm:
-            if(!skipping && ngc_eval_expression(line, pos, &value) == Status_OK)
+            if(!skipping && (status = ngc_eval_expression(line, pos, &value)) == Status_OK)
                 system_raise_alarm((alarm_code_t)value);
             break;
 
         case NGCFlowCtrl_RaiseError:
-            if(!skipping && ngc_eval_expression(line, pos, &value) == Status_OK)
+            if(!skipping && (status = ngc_eval_expression(line, pos, &value)) == Status_OK)
                 status = (status_code_t)value;
             break;
 
         case NGCFlowCtrl_Sub:
             if(hal.stream.file) {
-                ngc_sub_t *sub;
                 if(o_label > NGC_MAX_PARAM_ID) {
-
-                    if((sub = subs)) do {
-                        if(sub->o_label == o_label && sub->file == hal.stream.file)
-                            break;
-                    } while(sub->next && (sub = sub->next));
-
-                    if(sub == NULL || sub->o_label != o_label)
+                    if(!sub_get(o_label))
                         status = Status_FlowControlSyntaxError;
-                } else if(!(skip_sub = (sub = add_sub(o_label, line_number, hal.stream.file)) != NULL))
+                } else if(!(skip_sub = add_sub(o_label, line_number, hal.stream.file) != NULL))
                     status = Status_FlowControlOutOfMemory;
             } else
                 status = Status_FlowControlNotExecutingMacro;
@@ -664,13 +704,17 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
 
         case NGCFlowCtrl_EndSub:
             if(hal.stream.file) {
-                if(!skip_sub) {
-                    stack_unwind_sub(o_label);
-                    if(ngc_eval_expression(line, pos, &value) == Status_OK) {
-                        ngc_named_param_set("_value", value);
-                        ngc_named_param_set("_value_returned", 1.0f);
-                    } else
-                        ngc_named_param_set("_value_returned", 0.0f);
+                ngc_sub_t *sub;
+                if(!(sub = sub_get(o_label)))
+                    status = Status_FlowControlSyntaxError;
+                else if(skip_sub && o_label > NGC_MAX_PARAM_ID) {
+                    stack[stack_idx].skip = false;
+                    stream_reposition(sub->file, sub->file_pos, sub->line_number);
+                } else {
+                    status_code_t status = ngc_eval_expression(line, pos, &value);
+
+                    stack_unwind_sub(o_label, true);
+                    ngc_set_return_value(value, status == Status_OK);
                 }
                 skip_sub = false;
             } else
@@ -689,39 +733,43 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
 
                         char *subname;
                         if((subname = ngc_string_param_get((ngc_string_id_t)o_label))) {
-                            char filename[60];
-                            vfs_file_t *file;
-#if LITTLEFS_ENABLE
-                            // Search /littlefs first, then root, whenever LittleFS is enabled (1 OR 2).
-                            // With LITTLEFS_ENABLE==2 and an SD card present, LittleFS is mounted at
-                            // /littlefs (root is the SD card), so O<name> CALL must look there too -
-                            // a "== 1" test missed that case and left the file-open to fail (then masked
-                            // as error:81 at the sub==NULL check below). The root fallback still covers
-                            // LITTLEFS_ENABLE==2 with no SD card, where LittleFS is mounted as root.
-                            sprintf(filename, "/littlefs/%s.macro", subname);
+                            // Upstream's vfs_locate_file() searches root, then /littlefs, then
+                            // /embedded - it subsumes the fork's explicit /littlefs-first search
+                            // (the LITTLEFS_ENABLE==2 case that motivated it is covered; only the
+                            // precedence differs, root now wins over /littlefs when both hold the
+                            // same macro name).
+                            char _name[50];
+                            string_t macrob = { .name = _name, .len = sizeof(_name) - 1 }, macro = { .name = _name, .len = sizeof(_name) - 1, .base = &macrob };
 
-                            if((file = stream_redirect_read(filename, onNamedSubError, onNamedSubEOF)) == NULL) {
-                                sprintf(filename, "/%s.macro", subname);
-                                file = stream_redirect_read(filename, onNamedSubError, onNamedSubEOF);
+                            if(!strset_(&macro, strlen(subname) + 8, subname))
+                                status = Status_FlowControlOutOfMemory;
+
+                            if(status == Status_OK) {
+
+                                const char *path;
+                                vfs_file_t *file = NULL;
+
+                                if((path = vfs_locate_file(strcat(macro.name, ".macro"))))
+                                    file = stream_redirect_read(path, onNamedSubError, onNamedSubEOF);
+
+                                if(macro.name != _name)
+                                    free(macro.name);
+
+                                if(file) {
+                                    if((sub = add_sub(o_label, line_number, file)) == NULL) {
+                                        status = Status_FlowControlOutOfMemory;
+                                        stream_redirect_close(file);
+                                    }
+                                } else
+                                    status = Status_FileOpenFailed;
                             }
-#else
-                            sprintf(filename, "/%s.macro", subname);
-                            file = stream_redirect_read(filename, onNamedSubError, onNamedSubEOF);
-#endif
-                            if(file) {
-                                if((sub = add_sub(o_label, line_number, file)) == NULL)
-                                    status = Status_FlowControlOutOfMemory;
-                            } else
-                                status = Status_FileOpenFailed;
                        }
                     } else if((sub = subs)) do {
                         if(sub->o_label == o_label && sub->file == hal.stream.file)
                             break;
                     } while((sub = sub->next));
 
-                    if(sub == NULL)
-                        status = Status_FlowControlSyntaxError;
-                    else {
+                    if(sub) {
 
                         float params[30];
                         ngc_param_id_t param_id = 1;
@@ -731,7 +779,7 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
                             param_id++;
                         }
 
-                        if(status == Status_OK && param_id < 30) do {
+                        if(status == Status_OK && param_id <= 30) do {
                             ngc_param_get(param_id, &params[param_id - 1]);
                         } while(++param_id <= 30);
 
@@ -750,12 +798,18 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
                             }
 
                             if(status == Status_OK) {
-                                ngc_named_param_set("_value", 0.0f);
-                                ngc_named_param_set("_value_returned", 0.0f);
+                                ngc_set_return_value(0.0f, false);
                                 stream_reposition(sub->file, sub->file_pos, sub->line_number);
                             }
                         }
-                    }
+
+                        if(status != Status_OK && o_label > NGC_MAX_PARAM_ID)
+                            stream_redirect_close(sub->file);
+                        else
+                            skip_sub = stack[stack_idx].skip = o_label > NGC_MAX_PARAM_ID;
+
+                    } else if(status == Status_OK)
+                        status = Status_FlowControlSyntaxError;
                 }
             } else
                 status = Status_FlowControlNotExecutingMacro;
@@ -766,17 +820,14 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
                 if(!skipping) {
 
                     bool g65_return = false;
+                    status_code_t status = ngc_eval_expression(line, pos, &value);
 
                     if(exec_sub)
-                        stack_unwind_sub(o_label);
+                        stack_unwind_sub(o_label, true);
                     else if((g65_return = !!grbl.on_macro_return))
-                        ngc_flowctrl_unwind_stack(stack[stack_idx].file);
+                        ngc_flowctrl_unwind_stack(stack_idx == -1 ? hal.stream.file : stack[stack_idx].file);
 
-                    if(ngc_eval_expression(line, pos, &value) == Status_OK) {
-                        ngc_named_param_set("_value", value);
-                        ngc_named_param_set("_value_returned", 1.0f);
-                    } else
-                        ngc_named_param_set("_value_returned", 0.0f);
+                    ngc_set_return_value(value, status == Status_OK);
 
                     if(g65_return)
                         grbl.on_macro_return();
@@ -789,16 +840,17 @@ FLASHMEM status_code_t ngc_flowctrl (uint32_t o_label, line_number_t line_number
             status = Status_FlowControlSyntaxError;
     }
 
-    if(status != Status_OK) {
-        ngc_flowctrl_init();
-        *skip = false;
-        if(settings.flags.ngc_debug_out)
-            report_message(line, Message_Plain);
-    } else {
+    if(status == Status_OK) {
         *skip = skip_sub || (stack_idx >= 0 && stack[stack_idx].skip);
    //     char buf[200];
    //     sprintf(buf, "%d %d %d %s", *skip, stack_idx, stack[stack_idx].operation, line);
    //     report_message(buf, Message_Plain);
+    } else {
+        *skip = false;
+        if(!ns_running())
+            ngc_flowctrl_init();
+        if(settings.flags.ngc_debug_out)
+            report_message(line, Message_Plain);
     }
 
     return status;

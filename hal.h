@@ -3,7 +3,7 @@
 
   Part of grblHAL
 
-  Copyright (c) 2016-2025 Terje Io
+  Copyright (c) 2016-2026 Terje Io
 
   grblHAL is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -43,41 +43,57 @@
 
 #define HAL_VERSION 10
 
+typedef union {
+    uint8_t value;
+    struct {
+        uint8_t limits  :1, //!< Pullup resistors for limit inputs are are supported.
+                control :1, //!< Pullup resistors for control inputs are supported.
+                probe   :1, //!< Pullup resistors for probe inputs are supported.
+                unused  :5;
+    };
+} pullup_enable_t;
+
 // Bitmap flags for driver capabilities, to be set by driver in driver_init() or plugins,
 // flags may be cleared by plugins or the core to switch off capabilities.
 typedef union {
     uint32_t value; //!< All bitmap flags.
-    struct {
-        uint32_t software_debounce           :1, //!< Software debounce of input switches signals is supported.
-                 step_pulse_delay            :1, //!< Stepper step pulse delay is supported.
-                 limits_pull_up              :1, //!< Pullup resistors for limit inputs are are supported.
-                 control_pull_up             :1, //!< Pullup resistors for control inputs are supported.
-                 probe_pull_up               :1, //!< Pullup resistors for probe inputs are supported.
-                 amass_level                 :2, // 0...3 Deprecated?
-                 spindle_encoder             :1, //!< Spindle encoder is supported.
-                 spindle_encoder_index_event :1, //!< Spindle encoder is supported.
-                 spindle_sync                :1, //!< Spindle synced motion is supported.
-                 sd_card                     :1,
-                 littlefs                    :1,
-                 bluetooth                   :1,
-                 ethernet                    :1,
-                 wifi                        :1,
-                 spindle_pid                 :1,
-                 mpg_mode                    :1,
-                 laser_ppi_mode              :1, //!< Laser PPI (Pulses Per Inch) mode is supported.
-                 atc                         :1, //!< Automatic tool changer (ATC) is supported.
-                 no_gcode_message_handling   :1,
-                 odometers                   :1,
-                 pwm_spindle                 :1,
-                 probe_latch                 :1, //!< Deprecated.
-                 probe                       :1, //!< Primary (default) probe input is supported.
-                 probe2                      :1, //!< 2nd or 3rd probe input is supported.
-                 toolsetter                  :1, //!< Toolsetter (2nd probe) input is supported.
-                 rtc                         :1,
-                 rtc_set                     :1,
-                 bltouch_probe               :1,
-                 modbus_rtu                  :1, // Modbus RTU stream is enabled.
-                 unassigned                  :3;
+    union {
+        struct {
+            uint32_t software_debounce           :1, //!< Software debounce of input switches signals is supported.
+                     step_pulse_delay            :1, //!< Stepper step pulse delay is supported.
+                     limits_pull_up              :1, //!< Pullup resistors for limit inputs are are supported.
+                     control_pull_up             :1, //!< Pullup resistors for control inputs are supported.
+                     probe_pull_up               :1, //!< Pullup resistors for probe inputs are supported.
+                     spindle_encoder             :1, //!< Spindle encoder is supported.
+                     spindle_encoder_index_event :1, //!< Spindle encoder is supported.
+                     spindle_sync                :1, //!< Spindle synced motion is supported.
+                     sd_card                     :1,
+                     littlefs                    :1,
+                     bluetooth                   :1,
+                     ethernet                    :1,
+                     wifi                        :1,
+                     spindle_pid                 :1,
+                     mpg_mode                    :1,
+                     laser_ppi_mode              :1, //!< Laser PPI (Pulses Per Inch) mode is supported.
+                     atc                         :1, //!< Automatic tool changer (ATC) is supported.
+                     no_gcode_message_handling   :1,
+                     odometers                   :1,
+                     pwm_spindle                 :1,
+                     probe_latch                 :1, //!< Deprecated.
+                     probe                       :1, //!< Primary (default) probe input is supported.
+                     probe2                      :1, //!< 2nd or 3rd probe input is supported.
+                     toolsetter                  :1, //!< Toolsetter (2nd probe) input is supported.
+                     rtc                         :1,
+                     rtc_set                     :1,
+                     bltouch_probe               :1,
+                     modbus_rtu                  :1, // Modbus RTU stream is enabled.
+                     unassigned                  :5;
+        };
+        struct {
+            uint32_t pad0           :2,
+                     pullup_enabled :3, //!< pullup_enable_t inject.
+                     pad1           :27;
+        };
     };
 } driver_cap_t;
 
@@ -480,16 +496,17 @@ typedef enum {
 } timer_resolution_t;
 
 typedef union {
-    uint8_t value; //!< All bitmap flags.
+    uint16_t value; //!< All bitmap flags.
     struct {
-        uint8_t periodic :1, //!<
-                up       :1, //!< Timer supports upcounting
-                comp1    :1, //!< Timer supports compare interrupt 0
-                comp2    :1, //!< Timer supports compare interrupt 1
-                comp3    :1, //!< Timer supports compare interrupt 2
-                ext_clk  :1, //!< External clock supported
-                encoder  :1, //!< Encoder mode supported
-                unused   :1;
+        uint16_t periodic   :1, //!<
+                 resolution :2, //!< timer_resolution_t
+                 up         :1, //!< Timer supports upcounting
+                 comp1      :1, //!< Timer supports compare interrupt 0
+                 comp2      :1, //!< Timer supports compare interrupt 1
+                 comp3      :1, //!< Timer supports compare interrupt 2
+                 ext_clk    :1, //!< External clock supported
+                 encoder    :1, //!< Encoder mode supported
+                 unused     :7;
     };
 } timer_cap_t;
 
@@ -547,6 +564,11 @@ typedef struct {
  *  RTC (Real Time Clock  *
  **************************/
 
+/*! \brief Pointer to function for getting the current time.
+\param datetime pointer to a \a timeval struct.
+\\returns \a true if successful.
+*/typedef bool (*rtc_get_time_ptr)(struct timeval *time);
+
 /*! \brief Pointer to function for setting the current datetime.
 \param datetime pointer to a \a tm struct.
 \\returns \a true if successful.
@@ -560,6 +582,7 @@ typedef bool (*rtc_get_datetime_ptr)(struct tm *datetime);
 typedef bool (*rtc_set_datetime_ptr)(struct tm *datetime);
 
 typedef struct {
+    rtc_get_time_ptr get_time;          //!< Optional handler getting the current time.
     rtc_get_datetime_ptr get_datetime;  //!< Optional handler getting the current datetime.
     rtc_set_datetime_ptr set_datetime;  //!< Optional handler setting the current datetime.
 } rtc_ptrs_t;
@@ -651,7 +674,6 @@ typedef struct {
     spindle_data_ptrs_t spindle_data;       //!< Handlers for getting/resetting spindle data (RPM, angular position, ...).
     stepper_ptrs_t stepper;                 //!< Handlers for stepper motors.
     io_stream_t stream;                     //!< Handlers for stream I/O.
-    settings_changed_ptr settings_changed;  //!< Deprecated, hook into grbl.on_settings_changed in new code.
     probe_ptrs_t probe;                     //!< Optional handlers for probe input(s).
     tool_ptrs_t tool;                       //!< Optional handlers for tool changes.
     timer_ptrs_t timer;                     //!< Optional handlers for claiming and controlling timers.

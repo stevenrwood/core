@@ -119,6 +119,10 @@
 #define M7_LIMIT_ENABLE 0
 #endif
 
+#define PULLUP_LIMITS   0b001
+#define PULLUP_CONTROL  0b010
+#define PULLUP_PROBE    0b100
+
 #ifndef NEOPIXELS_ENABLE
 #define NEOPIXELS_ENABLE    0
 #endif
@@ -180,6 +184,10 @@
 #endif
 #ifndef EEPROM_IS_FRAM
 #define EEPROM_IS_FRAM      0
+#endif
+
+#ifndef BBRAM_ENABLE
+#define BBRAM_ENABLE        0
 #endif
 
 #if EEPROM_ENABLE || KEYPAD_ENABLE == 1 || I2C_STROBE_ENABLE || (DISPLAY_ENABLE & DISPLAY_I2C) || (TRINAMIC_ENABLE && TRINAMIC_I2C)
@@ -506,8 +514,12 @@
 #ifndef PROBE_DISCONNECT_ENABLE
 #define PROBE_DISCONNECT_ENABLE 0
 #endif
+#ifndef OPTIONAL_STOP_ENABLE
 #ifndef STOP_DISABLE_ENABLE
-#define STOP_DISABLE_ENABLE 0
+#define OPTIONAL_STOP_ENABLE 0
+#else
+#define OPTIONAL_STOP_ENABLE STOP_DISABLE_ENABLE
+#endif
 #endif
 #ifndef BLOCK_DELETE_ENABLE
 #define BLOCK_DELETE_ENABLE 0
@@ -523,10 +535,6 @@
 #endif
 #ifndef LIMITS_OVERRIDE_ENABLE
 #define LIMITS_OVERRIDE_ENABLE 0
-#endif
-
-#if SAFETY_DOOR_ENABLE && defined(NO_SAFETY_DOOR_SUPPORT)
-#error "Driver does not support safety door functionality!"
 #endif
 
 //
@@ -596,6 +604,9 @@
 #ifndef MDNS_ENABLE
 #define MDNS_ENABLE         0
 #endif
+#ifndef SNTP_ENABLE
+#define SNTP_ENABLE         0
+#endif
 #ifndef SSDP_ENABLE
 #define SSDP_ENABLE         0
 #endif
@@ -643,6 +654,17 @@
 #define NETWORK_WEBSOCKET_PORT  81
 #else
 #define NETWORK_WEBSOCKET_PORT  80
+#endif
+#endif
+#if SNTP_ENABLE
+#ifndef SNTP_SERVER_ADDR0
+#define SNTP_SERVER_ADDR0       "pool.ntp.org"
+#endif
+#ifndef SNTP_SERVER_ADDR1
+#define SNTP_SERVER_ADDR1       ""
+#endif
+#ifndef SNTP_SERVER_ADDR2
+#define SNTP_SERVER_ADDR2       ""
 #endif
 #endif
 #if NETWORK_IPMODE < 0 || NETWORK_IPMODE > 2
@@ -731,11 +753,12 @@
 #endif
 #endif
 
-#define FS_FATFS    0b00001
-#define FS_SDCARD   0b00010
-#define FS_LFS      0b00100
-#define FS_LFS_ROOT 0b01000
-#define FS_YMODEM   0b10000
+#define FS_FATFS    0b000001
+#define FS_SDCARD   0b000010
+#define FS_LFS      0b000100
+#define FS_LFS_ROOT 0b001000
+#define FS_YMODEM   0b010000
+#define FS_POSIX    0b100000 // For simulator
 
 // LITTLEFS_ENABLE=2 now means "enable YMODEM uploads" in addition to its
 // existing semantic of "mount LittleFS as root" (the latter only applies

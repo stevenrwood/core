@@ -3,7 +3,7 @@
 
   Part of grblHAL
 
-  Copyright (c) 2025 Terje Io
+  Copyright (c) 2025-2026 Terje Io
 
   grblHAL is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -50,6 +50,17 @@ bool json_end (json_out_t *json)
     if(json) {
         vfs_write("}", 1, 1, json->file);
         free(json);
+    }
+
+    return json != NULL;
+}
+
+bool json_close (json_out_t *json)
+{
+    if(json) {
+        vfs_file_t *file = json->file;
+        json_end(json);
+        vfs_close(file);
     }
 
     return json != NULL;
@@ -167,11 +178,9 @@ bool json_add_string (json_out_t *json, const char *tag, const char *s)
 
             s1 = s;
 
-            while((c = *s++)) {
+            do {
 
-                esc[1] = '\0';
-
-                switch(c) {
+                switch((c = *s++)) {
 
                     case '\"':
                     case '\\':
@@ -203,17 +212,17 @@ bool json_add_string (json_out_t *json, const char *tag, const char *s)
                         s2 = s1;
                         esc[1] = 't';
                         break;
-                        break;
                 }
-            }
 
-            if(s2) {
-                vfs_write(s2, s2 - s1, 1, json->file);
-                s1 = s;
-                s2 = NULL;
-                vfs_write(esc, 2, 1, json->file);
-            } else if(c == '\0' && *s1 != '\0')
-                vfs_puts(s1, json->file);
+                if(s2) {
+                    vfs_write(s2, s - s1 - 1, 1, json->file);
+                    s1 = s;
+                    s2 = NULL;
+                    vfs_write(esc, 2, 1, json->file);
+                } else if(c == '\0' && *s1 != '\0')
+                    vfs_puts(s1, json->file);
+
+            } while(c != '\0');
         }
 
         vfs_write("\"", 1, 1, json->file);
@@ -227,11 +236,58 @@ bool json_add_int (json_out_t *json, const char *tag, int32_t value)
     bool ok;
 
     if((ok = add_tag(json, tag))) {
-        char *v = uitoa((uint32_t)(value < 0 ? -value : value));
+        char *v = uitoa(value < 0 ? 0U - (uint32_t)value : (uint32_t)value);
         if(value < 0)
             vfs_write("-", 1, 1, json->file);
         vfs_puts(v, json->file);
     }
 
     return ok;
+}
+
+bool json_add_real (json_out_t *json, const char *tag, real_t value, uint8_t decimal_places)
+{
+    bool ok;
+
+    if((ok = add_tag(json, tag)))
+        vfs_puts(trim_float(ftoa(value, decimal_places)), json->file);
+
+    return ok;
+}
+
+// a **very** basic json parser, to be improved...
+bool json_parse_string (char *json, json_callback_ptr callback, void *data)
+{
+    bool is_string, done = false;
+    char c, *s, *e, *tag, *value;
+
+    if(*(s = json) == '{' && *(++s) == '"') {
+        s++;
+        do {
+            if((e = strchr(s, '"'))) {
+                tag = s;
+                *e = '\0';
+                if(*(s = e + 1) == ':') {
+                    if((is_string = *(++s) == '"')) {
+                        if((e = strchr(++s, '"'))) {
+                            value = s;
+                            *e = '\0';
+                            s = e + 1;
+                        }
+                    } else if((e = strchr(s, ',')) || (e = strchr(s, '}'))) {
+                        value = s;
+                        c = *e;
+                        *e = '\0';
+                        s = e + 1;
+                    }
+                    if(e) {
+                        done = callback(tag, value, is_string, data);
+                    } else
+                        break;
+                }
+            }
+        } while(e && !done);
+    }
+
+    return done;
 }

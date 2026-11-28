@@ -90,7 +90,7 @@ typedef struct {
     const void *fs;
     size_t size;
     vfs_file_status_t status;
-    uint8_t handle __attribute__ ((aligned (4))); // first byte of file handle structure
+    void *handle __attribute__ ((aligned (sizeof(void *)))); //!< Pointer to the underlying file system handle, can also be extended to hold actual handle data. Must be last!
 } vfs_file_t;
 
 struct vfs_dir;
@@ -121,6 +121,7 @@ typedef size_t (*vfs_write_ptr)(const void *buffer, size_t size, size_t count, v
 typedef void (*vfs_close_ptr)(vfs_file_t *file);
 typedef size_t (*vfs_ftell_ptr)(vfs_file_t *file);
 typedef int (*vfs_fseek_ptr)(vfs_file_t *file, size_t offset);
+typedef int (*vfs_ftruncate_ptr)(vfs_file_t *file, size_t length);
 typedef bool (*vfs_eof_ptr)(vfs_file_t *file);
 typedef int (*vfs_rename_ptr)(const char *from, const char *to);
 typedef int (*vfs_unlink_ptr)(const char *filename);
@@ -137,6 +138,7 @@ typedef int (*vfs_utime_ptr)(const char *filename, struct tm *modified);
 
 typedef bool (*vfs_getfree_ptr)(vfs_free_t *free);
 typedef int (*vfs_format_ptr)(void);
+typedef bool (*vfs_device_mount_ptr)(const void *dev, bool mount);
 
 typedef struct
 {
@@ -148,6 +150,7 @@ typedef struct
     vfs_write_ptr fwrite;
     vfs_ftell_ptr ftell;
     vfs_fseek_ptr fseek;
+    vfs_ftruncate_ptr ftruncate;
     vfs_eof_ptr feof;
     vfs_rename_ptr frename;
     vfs_unlink_ptr funlink;
@@ -163,6 +166,7 @@ typedef struct
     vfs_getcwd_ptr fgetcwd;
     vfs_getfree_ptr fgetfree;
     vfs_format_ptr format;
+    vfs_device_mount_ptr device_mount;
 } vfs_t;
 
 typedef void (*on_vfs_changed_ptr)(const vfs_t *fs);
@@ -178,6 +182,7 @@ typedef struct {
 typedef struct vfs_mount
 {
     char path[VFS_MOUNT_PATH_LEN];
+    const void *device;
     const vfs_t *vfs;
     vfs_st_mode_t mode;
 #ifdef ESP_PLATFORM // some versions of ESP-IDF/Compiler combos are fcked up
@@ -209,16 +214,18 @@ typedef struct {
 struct vfs_dir {
     const void *fs;
     vfs_mount_ll_entry_t *mounts;
-    uint8_t handle __attribute__ ((aligned (4))); // must be last!
+    void *handle __attribute__ ((aligned (sizeof(void *)))); //!< Pointer to the underlying file system handle, can also be extended to hold actual handle data. Must be last!
 };
+
+#define VFS_HANDLE_SIZE sizeof(((vfs_file_t *)0)->handle)
 
 extern volatile int vfs_errno;
 extern vfs_events_t vfs;
 
 char *vfs_fixpath (char *path);
 
-bool vfs_mount (const char *path, const vfs_t *fs, vfs_st_mode_t mode);
-bool vfs_unmount (const char *path);
+bool vfs_mount (const void *device, const char *path, const vfs_t *fs, vfs_st_mode_t mode);
+bool vfs_unmount (const void *device, const char *path);
 vfs_file_t *vfs_open (const char *filename, const char *mode);
 void vfs_close (vfs_file_t *file);
 size_t vfs_read (void *buffer, size_t size, size_t count, vfs_file_t *file);
@@ -226,6 +233,7 @@ size_t vfs_write (const void *buffer, size_t size, size_t count, vfs_file_t *fil
 int vfs_puts (const char *s, vfs_file_t *file);
 size_t vfs_tell (vfs_file_t *file);
 int vfs_seek (vfs_file_t *file, size_t offset);
+int vfs_truncate (vfs_file_t *file, size_t length);
 bool vfs_eof (vfs_file_t *file);
 int vfs_rename (const char *from, const char *to);
 int vfs_unlink (const char *filename);
@@ -247,5 +255,7 @@ void vfs_drives_close (vfs_drives_t *handle);
 vfs_free_t *vfs_drive_getfree (vfs_drive_t *drive);
 int vfs_drive_format (vfs_drive_t *drive);
 vfs_drive_t *vfs_get_drive (const char *path);
+bool vfs_mount_set_mode (const char *path, vfs_st_mode_t mode);
+const char *vfs_locate_file (const char *filename);
 
 #endif // INCLUDE_VFS_H

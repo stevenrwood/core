@@ -33,7 +33,7 @@
 #include "tool_change.h"
 #include "state_machine.h"
 #ifdef KINEMATICS_API
-#include "kinematics.h"
+#include "kinematics/interface.h"
 #endif
 
 #include "config.h"
@@ -203,7 +203,7 @@ FLASHMEM static bool limits_pull_off (axes_signals_t axis, coord_data_t *distanc
     // Bypass mc_line(). Directly plan homing motion.
 #ifdef KINEMATICS_API
     coord_data_t k_target;
-    plan_buffer_line(kinematics.transform_from_cartesian(k_target.values, target.values), &plan_data);
+    plan_buffer_line(kinematics.transform_from_cartesian(&k_target, &target)->values, &plan_data);
 #else
     plan_buffer_line(target.values, &plan_data);
 #endif
@@ -247,7 +247,7 @@ FLASHMEM static bool limits_pull_off (axes_signals_t axis, coord_data_t *distanc
             }
         }
 
-        grbl.on_execute_realtime(STATE_HOMING);
+        task_execute(false);
     }
 
     st_reset(); // Immediately force kill steppers and reset step segment buffer.
@@ -386,7 +386,7 @@ FLASHMEM static bool homing_cycle (axes_signals_t cycle, axes_signals_t auto_squ
 
 #ifdef KINEMATICS_API
         coord_data_t k_target;
-        plan_buffer_line(kinematics.transform_from_cartesian(k_target.values, target.values), &plan_data);    // Bypass mc_line(). Directly plan homing motion.;
+        plan_buffer_line(kinematics.transform_from_cartesian(&k_target, &target)->values, &plan_data);    // Bypass mc_line(). Directly plan homing motion.;
 #else
         plan_buffer_line(target.values, &plan_data);    // Bypass mc_line(). Directly plan homing motion.
 #endif
@@ -477,7 +477,7 @@ FLASHMEM static bool homing_cycle (axes_signals_t cycle, axes_signals_t auto_squ
                 }
             }
 
-            grbl.on_execute_realtime(STATE_HOMING);
+            task_execute(false);
 
         } while(axislock.mask & AXES_BITMASK);
 
@@ -733,7 +733,7 @@ static bool check_arc_travel_limits (coord_data_t *target, coord_data_t *positio
         end.y = position->values[plane.axis_1] - center.y;
     }
 
-    if(labs(turns > 1))
+    if(labs(turns) > 1)
         x.value = 0b1111;                   // Crosses all
     else if(start.y >= 0.0f) {
         if(start.x > 0.0f) {                // Starts in Q1
@@ -783,14 +783,14 @@ static bool check_arc_travel_limits (coord_data_t *target, coord_data_t *positio
 
     memcpy(&corner1, turns > 0 ? position : target, sizeof(coord_data_t));
     corner1.values[plane.axis_0] = x.neg_x ? center.x - radius : min(position->values[plane.axis_0], target->values[plane.axis_0]);
-    corner1.values[plane.axis_1] = x.neg_y ? center.y - radius : max(position->values[plane.axis_1], target->values[plane.axis_1]);
+    corner1.values[plane.axis_1] = x.neg_y ? center.y - radius : min(position->values[plane.axis_1], target->values[plane.axis_1]);
 
     if(!grbl.check_travel_limits(corner1.values, sys.soft_limits, true, envelope))
         return false;
 
     memcpy(&corner2, turns > 0 ? target : position, sizeof(coord_data_t));
     corner2.values[plane.axis_0] = x.pos_x ? center.x + radius : max(position->values[plane.axis_0], target->values[plane.axis_0]);
-    corner2.values[plane.axis_1] = x.pos_y ? center.y + radius : min(position->values[plane.axis_1], target->values[plane.axis_1]);
+    corner2.values[plane.axis_1] = x.pos_y ? center.y + radius : max(position->values[plane.axis_1], target->values[plane.axis_1]);
 
    return grbl.check_travel_limits(corner2.values, sys.soft_limits, true, envelope);
 }

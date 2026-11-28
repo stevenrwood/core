@@ -28,6 +28,29 @@
 #include "grbl.h"
 #include "strutils.h"
 
+#if defined(_WIN32) || defined(__MSP432P401R__) || defined(PART_TM4C123GH6PM)
+
+FLASHMEM size_t strlcpy (char *dst, const char *src, size_t len)
+{
+    const char *s = src;
+    size_t dlen = len;
+
+    if(dlen) while(--dlen) {
+        if(!(*dst++ = *s++))
+            break;
+    }
+
+    if(dlen == 0) {
+        if(len)
+            *dst = '\0';
+        while(*s++);
+    }
+
+    return s - src - 1;
+}
+
+#endif // _WIN32 || __MSP432P401R__ || PART_TM4C123GH6PM
+
 /*! \brief Case insensitive search for first occurrence of a string inside another.
 \param s1 pointer to string to search.
 \param s2 pointer to string to search for.
@@ -356,4 +379,39 @@ FLASHMEM char *btoa (uint64_t bytes)
     strcat(buf, n == 0 ? " B" : n == 1 ? " KB" : n == 2 ? " MB" : " GB");
 
     return buf;
+}
+
+// string_t argument must be statically allocated or nulled before first call!
+FLASHMEM char *strset_ (string_t *string, size_t len, const char *s)
+{
+    if(!string->data && string->base) {
+        string->data = string->base->data;
+        string->len = string->base->len;
+    }
+
+    if(len > string->len) {
+        char *tmp;
+        if((tmp = realloc(string->base && string->data == string->base->data ? NULL : string->data, len + 1))) {
+            string->len = len;
+            string->data = tmp;
+        } else if(string->data) {
+            if(!string->base || string->data != string->base->data)
+                free(string->data); // TODO: try allocating again since a larger fragment may be available after free()?
+
+            string->data = string->base ? string->base->data : NULL;
+            string->len = string->base ? string->base->len : 0;
+        }
+    }
+
+    if(len > string->len)
+        s = NULL;
+    else {
+        if(s)
+            strcpy(string->data, s);
+        else
+            *string->data = '\0';
+        s = string->data;
+    }
+
+    return (char *)s;
 }

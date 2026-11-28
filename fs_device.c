@@ -3,7 +3,7 @@
 
   Part of grblHAL
 
-  Copyright (c) 2025 Terje Io
+  Copyright (c) 2025-2026 Terje Io
 
   grblHAL is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -145,10 +145,10 @@ static void fs_close (vfs_file_t *file)
 static size_t fs_read (void *buffer, size_t size, size_t count, vfs_file_t *file)
 {
     uint8_t *pos = (uint8_t *)buffer;
-    size_t rcount = iostream((io_stream_t **)&file->handle)->get_rx_buffer_count();
+    size_t rcount, bytes = iostream((io_stream_t **)&file->handle)->get_rx_buffer_count();
 
-    if((rcount = min(rcount, size * count))) {
-        while(rcount--)
+    if((rcount = bytes = min(bytes, size * count))) {
+        while(bytes--)
             *pos++ = (uint8_t)iostream((io_stream_t **)&file->handle)->read();
     }
 
@@ -200,9 +200,10 @@ static int fs_stat (const char *filename, vfs_stat_t *st)
     return device ? 0 : -1;
 }
 
-void fs_device_mount (void)
+bool fs_device_mount (void)
 {
     PROGMEM static const vfs_t fs = {
+        .fs_name = "device",
         .fopen = fs_open,
         .fclose = fs_close,
         .fread = fs_read,
@@ -211,7 +212,6 @@ void fs_device_mount (void)
         .feof = fs_eof,
         .funlink = fs_unlink,
         .fmkdir = fs_dirop,
-        .fchdir = fs_dirop,
         .frmdir = fs_dirop,
         .fopendir = fs_opendir,
         .fclosedir = fs_closedir,
@@ -220,5 +220,7 @@ void fs_device_mount (void)
     static bool ok = false;
 
     if(!ok)
-        ok = vfs_mount("/dev", &fs, (vfs_st_mode_t){ .directory = true, .hidden = true });
+        ok = vfs_mount(NULL, "/dev", &fs, (vfs_st_mode_t){ .directory = true, .hidden = true });
+
+    return ok;
 }

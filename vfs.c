@@ -23,17 +23,17 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 
 #include "hal.h"
+#include "strutils.h"
 #include "vfs.h"
-
-#ifndef VFS_CWD_LENGTH
-#define VFS_CWD_LENGTH 100
-#endif
 
 #ifdef ARDUINO_SAM_DUE
 #undef feof
 #endif
+
+typedef void (*vfs_ptr)(void);
 
 static vfs_mount_t *get_rootfs (void);
 
@@ -48,6 +48,9 @@ static inline vfs_mount_t *path_is_mount_dir (const char *path)
 
     size_t mlen;
 
+    if(*(path + plen - 1) == '/')
+        plen--;
+
     if((mount = mount->next)) do {
         mlen = strlen(mount->path) - 1;
         if(mlen == plen && !strncmp(mount->path, path, mlen))
@@ -59,51 +62,51 @@ static inline vfs_mount_t *path_is_mount_dir (const char *path)
 
 // NULL file system
 
-static vfs_file_t *fs_open (const char *filename, const char *mode)
+FLASHMEM static vfs_file_t *fs_open (const char *filename, const char *mode)
 {
     return NULL;
 }
 
-static void fs_close (vfs_file_t *file)
+FLASHMEM static void fs_close (vfs_file_t *file)
 {
 }
 
-static size_t fs_read (void *buffer, size_t size, size_t count, vfs_file_t *file)
-{
-    return 0;
-}
-
-static size_t fs_write (const void *buffer, size_t size, size_t count, vfs_file_t *file)
+FLASHMEM static size_t fs_read (void *buffer, size_t size, size_t count, vfs_file_t *file)
 {
     return 0;
 }
 
-static size_t fs_tell (vfs_file_t *file)
+FLASHMEM static size_t fs_write (const void *buffer, size_t size, size_t count, vfs_file_t *file)
 {
     return 0;
 }
 
-static int fs_seek (vfs_file_t *file, size_t offset)
+FLASHMEM static size_t fs_tell (vfs_file_t *file)
+{
+    return 0;
+}
+
+FLASHMEM static int fs_seek (vfs_file_t *file, size_t offset)
 {
     return -1;
 }
 
-static bool fs_eof (vfs_file_t *file)
+FLASHMEM static bool fs_eof (vfs_file_t *file)
 {
     return true;
 }
 
-static int fs_unlink (const char *filename)
+FLASHMEM static int fs_unlink (const char *filename)
 {
     return -1;
 }
 
-static int fs_dirop (const char *path)
+FLASHMEM static int fs_dirop (const char *path)
 {
     return -1;
 }
 
-static vfs_dir_t *fs_opendir (const char *path)
+FLASHMEM static vfs_dir_t *fs_opendir (const char *path)
 {
     static vfs_dir_t *dir = NULL;
 
@@ -112,70 +115,44 @@ static vfs_dir_t *fs_opendir (const char *path)
 
     if(dir) {
         vfs_mount_t **mount = (vfs_mount_t **)&dir->handle;
-        *mount = get_rootfs()->next;
+        *mount = get_rootfs();
     }
 
     return !strcmp(path, "/") ? dir : NULL;
 }
 
-static char *fs_readdir (vfs_dir_t *dir, vfs_dirent_t *dirent)
+FLASHMEM static char *fs_readdir (vfs_dir_t *dir, vfs_dirent_t *dirent)
 {
-    vfs_mount_t **mount = (vfs_mount_t **)&dir->handle;
+    *dirent->name = '\0';
 
-    vfs_errno = 0;
+    return NULL;
+}
 
-    if(*mount) {
-        strcpy(dirent->name, (*mount)->path + 1);
-        if(*dirent->name)
-            *(strchr(dirent->name, '\0') - 1) = '\0';
-        dirent->st_mode = (*mount)->mode;
-        dirent->st_mode.directory = true;
-        *mount = NULL;
-    /*    while((*mount = (*mount)->next)) {
-            if(!(*mount)->mode.hidden)
-                break;
-        }*/
+FLASHMEM static void fs_closedir (vfs_dir_t *dir)
+{
+}
+
+FLASHMEM static int fs_stat (const char *filename, vfs_stat_t *st)
+{
+    memset(st, 0, sizeof(vfs_stat_t));
+
+    if(*filename++ == '/' && *filename == '\0') {
+        st->st_size = -1;
+        st->st_mode.directory = On;
+        st->st_mode.read_only = get_rootfs()->next == NULL;
+        vfs_errno = 0;
     } else
-        *dirent->name = '\0';
+        vfs_errno = ENOTDIR;
 
-    return *dirent->name ? dirent->name : NULL;
+    return vfs_errno ? -1 : 0;
 }
 
-static void fs_closedir (vfs_dir_t *dir)
-{
-}
-
-static int fs_stat (const char *filename, vfs_stat_t *st)
-{
-    char path[64];
-    vfs_mount_t *mount;
-
-    if((mount = path_is_mount_dir(strcat(strcpy(path, "/"), filename)))) {
-
-        if(!(mount->vfs->fstat && (vfs_errno = mount->vfs->fstat("/", st) == 0))) {
-
-            vfs_errno = 0;
-            st->st_size = 1024;
-            st->st_mode = mount->mode;
-            st->st_mode.directory = true;
-#if ESP_PLATFORM
-            st->st_mtim = mount->st_mtim;
-#else
-            st->st_mtime = mount->st_mtime;
-#endif
-        }
-    } else
-        vfs_errno = -1;
-
-    return vfs_errno;
-}
-
-static int fs_chdir (const char *path)
+FLASHMEM static int fs_chdir (const char *path)
 {
     return !strcmp(path, "/") ? 0 : -1;
 }
 
-static char *fs_getcwd (char *buf, size_t size)
+FLASHMEM static char *fs_getcwd (char *buf, size_t size)
 {
     return "/";
 }
@@ -201,6 +178,12 @@ PROGMEM static const vfs_t fs_null = {
 
 // End NULL file system
 
+static struct {
+    uint8_t root     :1,
+            embedded :1,
+            littlefs :1,
+            unused   :5;
+} fsmounted = {0};
 static vfs_mount_t root = {
     .path = "/",
     .vfs = &fs_null,
@@ -208,18 +191,30 @@ static vfs_mount_t root = {
     .next = NULL
 };
 static vfs_mount_t *cwdmount = &root;
-static char cwd[VFS_CWD_LENGTH] = "/";
+static char _cwd[101] = "/";
+static string_t cwdb = { .name = _cwd, .len = sizeof(_cwd) - 1 }, cwd = { .name = _cwd, .len = sizeof(_cwd) - 1, .base = &cwdb };
 
 volatile int vfs_errno = 0;
 vfs_events_t vfs = {0};
 
-static vfs_mount_t *get_rootfs (void)
+static int _vfs_stat (vfs_mount_t *mount, const char *filename, vfs_stat_t *st);
+
+FLASHMEM static void mount_fs_null (void)
 {
-    return &root;    
+    root.vfs = &fs_null;
+    root.mode = (vfs_st_mode_t){ .directory = true, .read_only = true, .hidden = true };
+    fsmounted.root = Off;
+    if(cwdmount == &root)
+        strcpy(cwd.name, "/");
+}
+
+FLASHMEM static vfs_mount_t *get_rootfs (void)
+{
+    return &root;
 }
 
 // Strip trailing directory separator, FatFS dont't like it (WinSCP adds it)
-char *vfs_fixpath (char *path)
+FLASHMEM char *vfs_fixpath (char *path)
 {
     char *s = path + strlen(path) - 1;
     if(s > path && *s == '/' && s != strchr(path, '/'))
@@ -228,45 +223,52 @@ char *vfs_fixpath (char *path)
     return path;
 }
 
-static const char *parse_path (const char *path)
+// NOTE: only call once from public call
+FLASHMEM static const char *parse_path (const char *path)
 {
-    static char *abspath;
-    static size_t maxlen = 0;
+    static string_t abspath = {0};
 
-    if(strlen(cwd) + strlen(path) + 2 > maxlen) {
-        maxlen = max(VFS_CWD_LENGTH, strlen(cwd) + strlen(path) + 2);
-        abspath = realloc(abspath, maxlen);
+    char *fullpath;
+
+    if((fullpath = strset_(&abspath, strlen(cwd.name) + strlen(path) + 1, *path == '/' ? "/" : cwd.name))) {
+
+        char *newpath;
+
+        if((newpath = malloc(strlen(path) + 1))) {
+
+            strcpy(newpath, path);
+            strcpy(fullpath, *path == '/' ? "/" : cwd.name);
+
+            char *p, *el = strtok(newpath, "/");
+
+            while(el) {
+                if(!strcmp("..", el)) {
+                    if((p = strrchr(fullpath, '/')))
+                        *(p + (p == fullpath ? 1 : 0)) = '\0';
+                } else if(*el && strcmp(el, ".")) {
+                    if(strlen(fullpath) == 1)
+                        strcat(fullpath, el);
+                    else
+                        strcat(strcat(fullpath, "/"), el);
+                }
+                el = strtok(NULL, "/");
+            }
+
+            free(newpath);
+        } else
+            fullpath = NULL;
     }
 
-    if(abspath) {
+    vfs_errno = fullpath ? 0 : ENOMEM;
 
-        char newpath[VFS_CWD_LENGTH];
-
-        strcpy(newpath, path);
-        strcpy(abspath, *path == '/' ? "/" : cwd);
-
-        char *p, *el = strtok(newpath, "/");
-
-        while(el) {
-            if(!strcmp("..", el)) {
-                if((p = strrchr(abspath, '/')))
-                    *(p + (p == abspath ? 1 : 0)) = '\0';
-            } else if(*el && strcmp(el, ".")) {
-                if(strlen(abspath) == 1)
-                    strcat(abspath, el);
-                else
-                    strcat(strcat(abspath, "/"), el);
-            }
-            el = strtok(NULL, "/");
-        }
-    } else
-        maxlen = 0;
-
-    return abspath ? (const char *)abspath : path;
+    return fullpath;
 }
 
-static vfs_mount_t *get_mount (const char *path)
+FLASHMEM static vfs_mount_t *get_mount (const char *path)
 {
+    if(path == NULL)
+        return NULL;
+
     vfs_errno = 0;
 
     if(*path != '/')
@@ -290,7 +292,7 @@ static vfs_mount_t *get_mount (const char *path)
     return mount;
 }
 
-static const char *get_filename (vfs_mount_t *mount, const char *filename)
+FLASHMEM static const char *get_filename (vfs_mount_t *mount, const char *filename)
 {
     if(*filename == '/') {
         size_t len = strlen(mount->path);
@@ -299,7 +301,25 @@ static const char *get_filename (vfs_mount_t *mount, const char *filename)
         return filename;
 }
 
-vfs_file_t *vfs_open (const char *filename, const char *mode)
+FLASHMEM static vfs_mount_t *mount_modifiable (const char *path, size_t op_fn)
+{
+    vfs_mount_t *mount = get_mount(path);
+
+    if(mount == NULL || mount->mode.hidden)
+        vfs_errno = EFAULT;
+    else if(mount->mode.read_only)
+        vfs_errno = EROFS;
+    else if(*((vfs_ptr *)((uint8_t *)mount->vfs + op_fn)) == NULL)
+        vfs_errno = EPERM;
+    else if(!strncmp(mount->path, path, strlen(path)))
+        vfs_errno = EISDIR;
+    else
+        vfs_errno = 0;
+
+    return vfs_errno ? NULL : mount;
+}
+
+FLASHMEM vfs_file_t *vfs_open (const char *filename, const char *mode)
 {
     vfs_file_t *file = NULL;
     vfs_mount_t *mount = get_mount(filename);
@@ -312,31 +332,37 @@ vfs_file_t *vfs_open (const char *filename, const char *mode)
     return file;
 }
 
-void vfs_close (vfs_file_t *file)
+FLASHMEM void vfs_close (vfs_file_t *file)
 {
+    vfs_t *fs;
+    bool update;
+
     vfs_errno = 0;
+
+    if((update = file->status.update))
+        fs = (vfs_t *)file->fs;
 
     ((vfs_t *)(file->fs))->fclose(file);
 
-    if(file->status.update && vfs.on_fs_changed)
-        vfs.on_fs_changed((vfs_t *)file->fs);
+    if(update && vfs.on_fs_changed)
+        vfs.on_fs_changed(fs);
 }
 
-size_t vfs_read (void *buffer, size_t size, size_t count, vfs_file_t *file)
+FLASHMEM size_t vfs_read (void *buffer, size_t size, size_t count, vfs_file_t *file)
 {
     vfs_errno = 0;
 
     return ((vfs_t *)(file->fs))->fread(buffer, size, count, file);
 }
 
-size_t vfs_write (const void *buffer, size_t size, size_t count, vfs_file_t *file)
+FLASHMEM size_t vfs_write (const void *buffer, size_t size, size_t count, vfs_file_t *file)
 {
     vfs_errno = 0;
 
     return ((vfs_t *)(file->fs))->fwrite(buffer, size, count, file);
 }
 
-int vfs_puts (const char *s, vfs_file_t *file)
+FLASHMEM int vfs_puts (const char *s, vfs_file_t *file)
 {
     size_t count = strlen(s), ret;
 
@@ -348,28 +374,35 @@ int vfs_puts (const char *s, vfs_file_t *file)
     return (int)ret;
 }
 
-size_t vfs_tell (vfs_file_t *file)
+FLASHMEM size_t vfs_tell (vfs_file_t *file)
 {
     vfs_errno = 0;
 
     return ((vfs_t *)(file->fs))->ftell(file);
 }
 
-int vfs_seek (vfs_file_t *file, size_t offset)
+FLASHMEM int vfs_seek (vfs_file_t *file, size_t offset)
 {
     vfs_errno = 0;
 
     return ((vfs_t *)(file->fs))->fseek(file, offset);
 }
 
-bool vfs_eof (vfs_file_t *file)
+FLASHMEM int vfs_truncate (vfs_file_t *file, size_t offset)
+{
+    vfs_errno = ((vfs_t *)(file->fs))->ftruncate ? 0 : EPERM;
+
+    return vfs_errno ? -1 : ((vfs_t *)(file->fs))->ftruncate(file, offset);
+}
+
+FLASHMEM bool vfs_eof (vfs_file_t *file)
 {
     vfs_errno = 0;
 
     return ((vfs_t *)(file->fs))->feof(file);
 }
 
-int vfs_rename (const char *from, const char *to)
+FLASHMEM int vfs_rename (const char *from, const char *to)
 {
     int ret;
 
@@ -385,69 +418,108 @@ int vfs_rename (const char *from, const char *to)
     return ret;
 }
 
-int vfs_unlink (const char *filename)
+FLASHMEM int vfs_unlink (const char *filename)
 {
-    int ret;
+    int ret = -1;
+    vfs_mount_t *mount; // TODO: test for dir?
 
-    vfs_mount_t *mount = get_mount(filename); // TODO: test for dir?
-
-    if((ret = mount ? mount->vfs->funlink(get_filename(mount, filename)) : -1) != -1 && vfs.on_fs_changed && !mount->mode.hidden)
-        vfs.on_fs_changed(mount->vfs);
+    if((filename = parse_path(filename)) && (mount = mount_modifiable(filename, offsetof(vfs_t, funlink)))) {
+        if((ret = mount->vfs->funlink(get_filename(mount, filename))) != -1 && vfs.on_fs_changed)
+            vfs.on_fs_changed(mount->vfs);
+    }
 
     return ret;
 }
 
-int vfs_mkdir (const char *path)
-{
-    int ret;
-
-    vfs_mount_t *mount = get_mount(path);
-
-    if((ret = mount ? mount->vfs->fmkdir(get_filename(mount, path)) : -1) != -1 && vfs.on_fs_changed && !mount->mode.hidden)
-        vfs.on_fs_changed(mount->vfs);
-
-    return ret;
-}
-
-int vfs_rmdir (const char *path)
-{
-    int ret;
-
-    vfs_mount_t *mount = get_mount(path);
-
-    if((ret = mount ? mount->vfs->frmdir(get_filename(mount, path)) : -1) != -1 && vfs.on_fs_changed && !mount->mode.hidden)
-        vfs.on_fs_changed(mount->vfs);
-
-    return ret;
-}
-
-int vfs_chdir (const char *path)
+FLASHMEM int vfs_mkdir (const char *path)
 {
     int ret = -1;
     vfs_mount_t *mount;
 
-    vfs_errno = 0;
-    path = parse_path(path);
-
-    if((mount = get_mount(path))) {
-        if(mount->vfs->fchdir)
-            ret = mount->vfs->fchdir(get_filename(mount, path));
-        else {
-            vfs_stat_t st;
-            if(!((ret = mount->vfs->fstat(get_filename(mount, path), &st)) == 0 && st.st_mode.directory))
-                ret = -1;
-        }
-    }
-
-    if(ret == 0) {
-        strcpy(cwd, path);
-        cwdmount = mount;
+    if((path = parse_path(path)) && (mount = mount_modifiable(path, offsetof(vfs_t, fmkdir)))) {
+        if((ret = mount->vfs->fmkdir(get_filename(mount, path))) != -1 && vfs.on_fs_changed)
+            vfs.on_fs_changed(mount->vfs);
     }
 
     return ret;
 }
 
-vfs_dir_t *vfs_opendir (const char *path)
+FLASHMEM int vfs_rmdir (const char *path)
+{
+    int ret = -1;
+    vfs_mount_t *mount;
+
+    if((path = parse_path(path)) && (mount = mount_modifiable(path, offsetof(vfs_t, frmdir)))) {
+
+        vfs_stat_t st;
+
+        if(_vfs_stat(mount, path, &st) == 0 && !st.st_mode.directory)
+            vfs_errno = ENOTDIR;
+        else if((ret = mount->vfs->frmdir(get_filename(mount, path))) != -1 && vfs.on_fs_changed)
+            vfs.on_fs_changed(mount->vfs);
+    }
+
+    return ret;
+}
+
+FLASHMEM int vfs_chdir (const char *path)
+{
+    char *cdir = NULL;
+    vfs_mount_t *mount;
+    string_t tmp;
+
+    if((vfs_errno = (tmp.name = malloc((tmp.len = strlen(cwd.name) + 1))) && (path = parse_path(path)) ? 0 : ENOMEM))
+        return -1;
+
+    if((mount = get_mount(path))) {
+        vfs_stat_t st;
+        strcpy(tmp.name, cwd.name);
+        if(mount->mode.hidden || (mount == cwdmount && !mount->vfs->fchdir && strcmp(path, cwd.name)))
+            vfs_errno = EPERM;
+        else if(!(mount->vfs->fstat(get_filename(mount, path), &st) == 0 && st.st_mode.directory))
+            vfs_errno = ENOTDIR;
+    } else
+        vfs_errno = ENOTDIR;
+
+    if(vfs_errno == 0 && mount->vfs->fchdir) {
+        if(mount == cwdmount)
+            cdir = mount->vfs->fgetcwd(NULL, 0);
+        if(mount->vfs->fchdir(get_filename(mount, path))) {
+            vfs_errno = EAGAIN;
+            if(cdir && mount->vfs->fchdir(cdir)) {
+                cwdmount = &root;
+                strcpy(cwd.name, (path = root.path));
+                vfs_errno = EIO;
+            } else
+                vfs_errno = EAGAIN;
+        }
+    }
+
+    if(vfs_errno == 0) {
+        if(strset_(&cwd, strlen(path) + 1, path)) {
+            if(cwdmount != mount && cwdmount->vfs->fchdir)
+                cwdmount->vfs->fchdir("/");
+            cwdmount = mount;
+        } else {
+            if(cdir && mount->vfs->fchdir(cdir)) {
+                cwdmount = &root;
+                strcpy(cwd.name, (path = root.path));
+                vfs_errno = EIO;
+            } else {
+                cwd.len = tmp.len;
+                cwd.name = tmp.name;
+                vfs_errno = ENOMEM;
+            }
+        }
+    }
+
+    if(tmp.name != cwd.name)
+        free(tmp.name);
+
+    return vfs_errno ? -1 : 0;
+}
+
+FLASHMEM vfs_dir_t *vfs_opendir (const char *path)
 {
     vfs_dir_t *dir = NULL;
     vfs_mount_t *mount = get_mount(path), *add_mount;
@@ -477,7 +549,7 @@ vfs_dir_t *vfs_opendir (const char *path)
     return dir;
 }
 
-vfs_dirent_t *vfs_readdir (vfs_dir_t *dir)
+FLASHMEM vfs_dirent_t *vfs_readdir (vfs_dir_t *dir)
 {
     static vfs_dirent_t dirent;
 
@@ -496,70 +568,84 @@ vfs_dirent_t *vfs_readdir (vfs_dir_t *dir)
 
         dirent.st_mode = ml->mount->mode;
         dirent.st_mode.directory = true;
-        dir->mounts = dir->mounts->next;
+        dir->mounts = ml->next;
         free(ml);
     }
 
     return *dirent.name == '\0' ? NULL : &dirent;
 }
 
-void vfs_closedir (vfs_dir_t *dir)
+FLASHMEM void vfs_closedir (vfs_dir_t *dir)
 {
     vfs_errno = 0;
 
     while(dir->mounts) {
         vfs_mount_ll_entry_t *ml = dir->mounts;
-        dir->mounts = dir->mounts->next;
+        dir->mounts = ml->next;
         free(ml);
     }
 
     ((vfs_t *)dir->fs)->fclosedir(dir);
 }
 
-char *vfs_getcwd (char *buf, size_t len)
+FLASHMEM char *vfs_getcwd (char *buf, size_t len)
 {
-    char *cwds = cwdmount->vfs->fgetcwd ? cwdmount->vfs->fgetcwd(NULL, len) : cwd;
-    size_t cwdlen = strlen(cwdmount->path) + strlen(cwds) + 2;
+    char *cwds = cwdmount->vfs->fgetcwd ? cwdmount->vfs->fgetcwd(NULL, len) : "/", *cwd;
+    size_t cwdlen;
 
     vfs_errno = 0;
 
-    if(buf == NULL) {
-        len = cwdlen + 1;
-        buf = (char *)malloc(cwdlen + 1);
+    if((cwd = (char *)malloc(strlen(cwdmount->path) + strlen(cwds) + 3))) {
+        strcat(strcpy(cwd, cwdmount->path), cwds + 1);
+        vfs_fixpath(cwd);
+        cwdlen = strlen(cwd);
+        if(buf) {
+            if(cwdlen < len)
+                strcpy(buf, cwd);
+            else {
+                buf = NULL;
+                vfs_errno = ERANGE;
+            }
+            free(cwd);
+        } else if(len == 0 || cwdlen < len)
+            buf = cwd;
+        else {
+            free(cwd);
+            vfs_errno = ERANGE;
+        }
+    } else {
+        buf = NULL;
+        vfs_errno = ENOMEM;
     }
 
-    if(buf && cwdlen < len)
-        strcat(strcpy(buf, cwdmount->path), cwds + 1);
-
-    vfs_fixpath(buf);
-
-    return cwdlen < len ? buf : NULL;
+    return buf;
 }
 
-int vfs_chmod (const char *filename, vfs_st_mode_t attr, vfs_st_mode_t mask)
+FLASHMEM int vfs_chmod (const char *filename, vfs_st_mode_t attr, vfs_st_mode_t mask)
 {
     vfs_mount_t *mount = get_mount(filename);
 
     return mount && mount->vfs->fchmod ? mount->vfs->fchmod(get_filename(mount, filename), attr, mask) : -1;
 }
 
-int vfs_stat (const char *filename, vfs_stat_t *st)
+FLASHMEM static int _vfs_stat (vfs_mount_t *mount, const char *filename, vfs_stat_t *st)
 {
-    filename = parse_path(filename);
-
-    vfs_mount_t *mount = get_mount(filename);
-
     return mount ? mount->vfs->fstat(get_filename(mount, filename), st) : -1;
 }
 
-int vfs_utime (const char *filename, struct tm *modified)
+FLASHMEM int vfs_stat (const char *filename, vfs_stat_t *st)
 {
-    vfs_mount_t *mount = get_mount(filename);
+    return (filename = parse_path(filename)) ? _vfs_stat(get_mount(filename), filename, st) : -1;
+}
+
+FLASHMEM int vfs_utime (const char *filename, struct tm *modified)
+{
+    vfs_mount_t *mount = get_mount((filename = parse_path(filename)));
 
     return mount && mount->vfs->futime ? mount->vfs->futime(get_filename(mount, filename), modified) : -1;
 }
 
-vfs_free_t *vfs_fgetfree (const char *path)
+FLASHMEM vfs_free_t *vfs_fgetfree (const char *path)
 {
     static vfs_free_t free;
 
@@ -571,24 +657,32 @@ vfs_free_t *vfs_fgetfree (const char *path)
     return NULL;
 }
 
-static bool vfs_get_time (struct tm *time)
+FLASHMEM static bool vfs_get_time (struct tm *time)
 {
     memset(time, 0, sizeof(struct tm));
 
- // 2025-01-01:00:00:00
-    time->tm_year = 2025 - 1900;
+ // 2026-01-01:00:00:00
+    time->tm_year = 2026 - 1900;
     time->tm_mday = 1;
 
     return true;
 }
 
-bool vfs_mount (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
+FLASHMEM bool vfs_mount (const void *device, const char *path, const vfs_t *fs, vfs_st_mode_t mode)
 {
     vfs_mount_t *mount;
+
+    if(fs->fchdir && !fs->fgetcwd)
+        return false;
+
+    if((mount = path_is_mount_dir(path)) && mount->vfs != &fs_null)
+        return mount->vfs == fs;
 
     if(!strcmp(path, "/")) {
         root.vfs = fs;
         root.mode = mode;
+        root.device = device;
+        fsmounted.root = On;
     } else if((mount = (vfs_mount_t *)calloc(1, sizeof(vfs_mount_t)))) {
 
         struct tm tm;
@@ -600,6 +694,7 @@ bool vfs_mount (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
         mount->vfs = fs;
         mount->mode = mode;
         mount->next = NULL;
+        mount->device = device;
         if(hal.rtc.get_datetime && hal.rtc.get_datetime(&tm)) {
 #ifdef ESP_PLATFORM
             mount->st_mtim = mktime(&tm);
@@ -608,13 +703,19 @@ bool vfs_mount (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
 #endif
         }
 
+        if(!strcmp(path, "/embedded"))
+            fsmounted.embedded = On;
+        else if(!strcmp(path, "/littlefs"))
+            fsmounted.littlefs = On;
+
         vfs_mount_t *lmount = &root;
 
         while(lmount->next)
             lmount = lmount->next;
 
         lmount->next = mount;
-    }
+    } else
+        fs = NULL;
 
     if(hal.rtc.get_datetime == NULL)
         hal.rtc.get_datetime = vfs_get_time;
@@ -625,23 +726,24 @@ bool vfs_mount (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
     return fs != NULL;
 }
 
-bool vfs_unmount (const char *path)
+FLASHMEM bool vfs_unmount (const void *device, const char *path)
 {
     // TODO: close open files?
 
-    if(!strcmp(path, "/")) {
-        root.vfs = &fs_null;
-        root.mode = (vfs_st_mode_t){ .directory = true, .read_only = true, .hidden = true };
-        if(cwdmount == &root)
-            strcpy(cwd, "/");
-    } else {
+    vfs_mount_t *mount;
 
-        vfs_mount_t *mount = get_mount(path);
-        if(mount) {
+    if((mount = get_mount(path)) && mount->vfs != &fs_null) {
+
+        if(vfs.on_unmount)
+            vfs.on_unmount(path);
+
+        if(mount->vfs == root.vfs)
+            mount_fs_null();
+        else {
 
             if(mount == cwdmount) {
                 cwdmount = &root;
-                strcpy(cwd, "/");
+                strcpy(cwd.name, "/");
             }
 
             vfs_mount_t *pmount = &root;
@@ -656,29 +758,30 @@ bool vfs_unmount (const char *path)
         }
     }
 
-    if(vfs.on_unmount)
-        vfs.on_unmount(path);
-
-    return true;
+    return !!mount;
 }
 
-vfs_drive_t *vfs_get_drive (const char *path)
+FLASHMEM vfs_drive_t *vfs_get_drive (const char *path)
 {
     static vfs_drive_t drive;
     static char mpath[VFS_MOUNT_PATH_LEN];
 
-    vfs_mount_t *mount = get_mount(path);
-    strcpy(mpath, mount->path);
-    drive.name = mount->vfs->fs_name;
-    drive.path = mpath;
-    drive.mode = mount->mode;
-    drive.removable = mount->vfs->removable;
-    drive.fs = mount->vfs;
+    vfs_mount_t *mount;
 
-    return &drive;
+    if((mount = get_mount(path))) {
+        strcpy(mpath, mount->path);
+        drive.name = mount->vfs->fs_name;
+        drive.path = mpath;
+        drive.mode = mount->mode;
+        drive.removable = mount->vfs->removable;
+        drive.fs = mount->vfs;
+    } else
+        memset(&drive, 0, sizeof(vfs_drive_t));
+
+    return &drive; // TODO: return NULL if not mounted?
 }
 
-vfs_drives_t *vfs_drives_open (void)
+FLASHMEM vfs_drives_t *vfs_drives_open (void)
 {
     vfs_drives_t *handle;
     vfs_mount_t *mount = &root;
@@ -702,7 +805,7 @@ vfs_drives_t *vfs_drives_open (void)
     return handle;
 }
 
-vfs_drive_t *vfs_drives_read (vfs_drives_t *handle, bool add_hidden)
+FLASHMEM vfs_drive_t *vfs_drives_read (vfs_drives_t *handle, bool add_hidden)
 {
     static vfs_drive_t drive;
     static char path[VFS_MOUNT_PATH_LEN];
@@ -729,12 +832,12 @@ vfs_drive_t *vfs_drives_read (vfs_drives_t *handle, bool add_hidden)
     return ok ? &drive : NULL;
 }
 
-void vfs_drives_close (vfs_drives_t *handle)
+FLASHMEM void vfs_drives_close (vfs_drives_t *handle)
 {
     free(handle);
 }
 
-vfs_free_t *vfs_drive_getfree (vfs_drive_t *drive)
+FLASHMEM vfs_free_t *vfs_drive_getfree (vfs_drive_t *drive)
 {
     static vfs_free_t free;
 
@@ -743,11 +846,89 @@ vfs_free_t *vfs_drive_getfree (vfs_drive_t *drive)
     return fs->fgetfree && fs->fgetfree(&free) ? &free : NULL;
 }
 
-int vfs_drive_format (vfs_drive_t *drive)
+FLASHMEM int vfs_drive_format (vfs_drive_t *drive)
 {
     const vfs_t *fs = drive->fs;
+    vfs_mount_t *mount = path_is_mount_dir(drive->path);
 
     stream_await_tx_clear(&hal.stream);
 
-    return (vfs_errno = fs->format ? fs->format() : -1);
+    if(mount && fs->format) {
+
+        int ferrno;
+
+        if(mount == cwdmount) {
+            strcpy(cwd.name, drive->path);
+            vfs_fixpath(cwd.name);
+        }
+
+        if(vfs.on_unmount)
+            vfs.on_unmount(drive->path);
+
+        if((ferrno = fs->format()) == 0) {
+            if(fs->device_mount && !fs->device_mount(mount->device, true))
+                ferrno = -1;
+            if(ferrno == 0 && vfs.on_mount)
+                vfs.on_mount(drive->path, drive->fs, drive->mode);
+        }
+
+        if((vfs_errno = ferrno) && fs->device_mount) {
+            if(mount == cwdmount) {
+                if(mount->vfs == root.vfs)
+                    mount_fs_null();
+                else {
+                    cwdmount = &root;
+                    strcpy(cwd.name, root.path);
+                }
+            }
+            fs->device_mount(mount->device, false); // dismount drive on error
+        }
+    } else
+        vfs_errno = -1;
+
+    return vfs_errno;
+}
+
+FLASHMEM bool vfs_mount_set_mode (const char *path, vfs_st_mode_t mode)
+{
+    vfs_mount_t *mount;
+    
+    if((mount = get_mount(path)) && !strncmp(path, mount->path, strlen(mount->path) - 1))
+        mount->mode = mode;
+
+    return !!mount;
+}
+
+FLASHMEM const char *vfs_locate_file (const char *filename)
+{
+    static char _name[32];
+    static string_t pathb = { .name = _name, .len = sizeof(_name) - 1 }, path = { .name = _name, .len = sizeof(_name) - 1, .base = &pathb };
+
+    vfs_stat_t st;
+
+    if(*filename == '/')
+        return fsmounted.root && vfs_stat(filename, &st) == 0 ? filename : NULL;
+
+    if(strset_(&path, strlen(filename) + 11, NULL)) {
+
+        if(fsmounted.root) {
+            strcat(strcpy(path.name, "/"), filename);
+            if(vfs_stat(path.name, &st) != 0)
+                *path.name = '\0';
+        }
+
+        if(!*path.name && fsmounted.littlefs) {
+            strcat(strcpy(path.name, "/littlefs/"), filename);
+            if(vfs_stat(path.name, &st) != 0)
+                *path.name = '\0';
+        }
+
+        if(!*path.name && fsmounted.embedded) {
+            strcat(strcpy(path.name, "/embedded/"), filename);
+            if(vfs_stat(path.name, &st) != 0)
+                *path.name = '\0';
+        }
+    }
+
+    return path.name && *path.name ? (const char *)path.name : NULL;
 }

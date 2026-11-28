@@ -51,6 +51,8 @@ typedef enum {
 
 typedef struct queue_entry {
     bool async;
+    uint8_t received;
+    modbus_exception_t exception;
     modbus_message_t msg;
     modbus_callbacks_t callbacks;
     struct queue_entry *next;
@@ -70,7 +72,6 @@ PROGMEM static const modbus_silence_timeout_t dflt_timeout =
 static modbus_rtu_stream_t stream;
 static int8_t stream_instance = -1;
 static uint32_t rx_timeout = 0, silence_until = 0, silence_timeout;
-static modbus_exception_t exception_code = ModBus_NoException;
 static modbus_silence_timeout_t silence;
 static queue_entry_t queue[MODBUS_QUEUE_LENGTH];
 static rtu_settings_t modbus;
@@ -90,7 +91,6 @@ static struct {
     bool no_rx;
 } stats = {};
 
-static driver_reset_ptr driver_reset;
 static on_report_options_ptr on_report_options;
 static nvs_address_t nvs_address;
 
@@ -113,7 +113,7 @@ static inline queue_entry_t *add_message (queue_entry_t *packet, modbus_message_
 
     if(callbacks && !sys.reset_pending) {
         memcpy(&packet->callbacks, callbacks, sizeof(modbus_callbacks_t));
-        if(callbacks->on_rx_timeout == NULL) // for backwards comaptibility
+        if(callbacks->on_rx_timeout == NULL) // for backwards compatibility
             packet->callbacks.on_rx_timeout = packet->callbacks.on_rx_exception;
         if(!packet->async && packet->callbacks.retries)
             packet->callbacks.on_rx_exception = packet->callbacks.on_rx_timeout = retry_exception;
@@ -129,6 +129,9 @@ static void tx_message (volatile queue_entry_t *msg)
         stream.set_direction(true);
 
     packet = msg;
+    packet->received = 0;
+    packet->exception = ModBus_NoException;
+
     state = ModBus_TX;
     rx_timeout = modbus.rx_timeout;
 
@@ -139,8 +142,7 @@ static void tx_message (volatile queue_entry_t *msg)
 // called once every ms
 static void modbus_poll (void *data)
 {
-    if(spin_lock)
-        return;
+    static uint8_t reply[5];
 
     spin_lock = true;
 
@@ -176,9 +178,72 @@ static void modbus_poll (void *data)
             }
             break;
 
-        case ModBus_AwaitReply:
-            if(rx_timeout && --rx_timeout == 0) {
+        case ModBus_AwaitReply:;
 
+            uint_fast8_t received = stream.get_rx_buffer_count();
+
+            if(received >= packet->msg.rx_length - packet->received || (received == 5 && !packet->received)) {
+
+                if(received == 5 && !packet->received) {
+
+                    for(; packet->received < 5; packet->received++ )
+                        reply[packet->received] = (uint8_t)stream.read();
+
+                    if(reply[0] == packet->msg.adu[0] && reply[1] == (packet->msg.adu[1] | 0x80)) {
+                         packet->msg.rx_length = 5;
+                         packet->exception = (modbus_exception_t)reply[2];
+                   } else if(packet->msg.rx_length != 5)
+                        break;
+                }
+
+                uint8_t *buf = (uint8_t *)((queue_entry_t *)packet)->msg.adu;
+                uint_fast8_t rx_len = packet->msg.rx_length;
+
+                stats.latency = max(stats.latency, modbus.rx_timeout - rx_timeout);
+
+                if(packet->received) {
+                    memcpy(buf, reply, 5);
+                    buf +=5;
+                    rx_len -= 5;
+                }
+
+                if(!packet->exception) {
+
+                    stats.rx_count++;
+
+                    if(rx_len) do {
+                        *buf++ = (uint8_t)stream.read();
+                    } while(--rx_len);
+                }
+
+                if(packet->msg.crc_check) {
+
+                    uint_fast16_t crc = modbus_crc16x(((queue_entry_t *)packet)->msg.adu, packet->msg.rx_length - 2);
+                    if(packet->msg.adu[packet->msg.rx_length - 2] != (crc & 0xFF) || packet->msg.adu[packet->msg.rx_length - 1] != (crc >> 8)) {
+                        stats.crc_errors++;
+                        packet->exception = ModBus_CRCError;
+                    }
+                }
+
+                if(packet->exception) {
+
+                    if(packet->exception != ModBus_CRCError)
+                        stats.rx_exceptions++;
+
+                    if((state = packet->async ? ModBus_Silent : ModBus_Exception) == ModBus_Silent) {
+                        if(packet->callbacks.on_rx_exception)
+                            packet->callbacks.on_rx_exception(packet->exception, packet->msg.context);
+                        packet = NULL;
+                    }
+                } else if((state = packet->async ? ModBus_Silent : ModBus_GotReply) == ModBus_Silent) {
+                    if(packet->callbacks.on_rx_packet)
+                        packet->callbacks.on_rx_packet(&((queue_entry_t *)packet)->msg);
+                    packet = NULL;
+                }
+
+            } else if(rx_timeout && --rx_timeout == 0) {
+
+                int32_t code;
                 stats.timeouts++;
 
                 if(packet->async) {
@@ -186,65 +251,21 @@ static void modbus_poll (void *data)
                     if(packet->callbacks.on_rx_timeout)
                         packet->callbacks.on_rx_timeout(0, packet->msg.context);
                     packet = NULL;
-                } else if(stream.read() == packet->msg.adu[0] && (stream.read() & 0x80)) {
-                    int32_t code = stream.read();
-                    exception_code = code == SERIAL_NO_DATA ? ModBus_UnknownException : (modbus_exception_t)(code & 0xFF);
+                    stats.no_rx &= !!received;
+                } else if(received && stream.read() == packet->msg.adu[0] && ((code = stream.read()) & 0x80)) {
+                    if(code != SERIAL_NO_DATA)
+                        code = stream.read();
+                    packet->exception = code == SERIAL_NO_DATA ? ModBus_UnknownException : (modbus_exception_t)(code & 0xFF);
                     state = ModBus_Exception;
                     stats.rx_exceptions++;
                 } else
                     state = ModBus_TimeoutException;
 
                 spin_lock = false;
-                if(state != ModBus_AwaitReply)
-                    silence_until = hal.get_elapsed_ticks() + silence_timeout;
-                return;
             }
 
-            if(stream.get_rx_buffer_count() >= packet->msg.rx_length) {
-
-                char *buf = (char *)((queue_entry_t *)packet)->msg.adu;
-                uint16_t rx_len = packet->msg.rx_length; // store original length for CRC check
-
-                stats.rx_count++;
-                stats.latency = max(stats.latency, modbus.rx_timeout - rx_timeout);
-
-                do {
-                    *buf++ = stream.read();
-                } while(--packet->msg.rx_length);
-
-                if(packet->msg.crc_check) {
-
-                    uint_fast16_t crc = modbus_crc16x(((queue_entry_t *)packet)->msg.adu, rx_len - 2);
-                    if(packet->msg.adu[rx_len - 2] != (crc & 0xFF) || packet->msg.adu[rx_len - 1] != (crc >> 8)) {
-                        // CRC check error
-                        stats.crc_errors++;
-                        if((state = packet->async ? ModBus_Silent : ModBus_Exception) == ModBus_Silent) {
-                            if(packet->callbacks.on_rx_exception)
-                                packet->callbacks.on_rx_exception(ModBus_CRCError, packet->msg.context);
-                            packet = NULL;
-                        }
-                        silence_until = hal.get_elapsed_ticks() + silence_timeout;
-                        break;
-                    }
-                }
-
-                if((state = packet->async ? ModBus_Silent : ModBus_GotReply) == ModBus_Silent) {
-                    if(packet->callbacks.on_rx_packet) {
-                        packet->msg.rx_length = rx_len;
-                        packet->callbacks.on_rx_packet(&((queue_entry_t *)packet)->msg);
-                    }
-                    packet = NULL;
-                }
-
+            if(state != ModBus_AwaitReply)
                 silence_until = hal.get_elapsed_ticks() + silence_timeout;
-            }
-            break;
-
-        case ModBus_TimeoutException:
-            if(packet->async)
-                state = ModBus_Silent;
-            stats.no_rx = stream.get_rx_buffer_count() == 0;
-            silence_until = hal.get_elapsed_ticks() + silence_timeout;
             break;
 
         default:
@@ -258,7 +279,7 @@ static bool modbus_send_rtu (modbus_message_t *msg, const modbus_callbacks_t *ca
 {
     static queue_entry_t sync_msg = {0};
 
-    if(msg->tx_length > MODBUS_MAX_ADU_SIZE || msg->rx_length > MODBUS_MAX_ADU_SIZE) {
+    if(msg->tx_length > MODBUS_MAX_ADU_SIZE || msg->rx_length < 5 || msg->rx_length > MODBUS_MAX_ADU_SIZE) {
         if(callbacks->on_rx_exception)
             callbacks->on_rx_exception(ModBus_IllegalSize, msg->context);
         return false;
@@ -279,13 +300,13 @@ static bool modbus_send_rtu (modbus_message_t *msg, const modbus_callbacks_t *ca
         is_blocking = true;
 
         while(state != ModBus_Idle)
-            grbl.on_execute_realtime(state_get());
+            task_execute(false);
 
         tx_message(add_message(&sync_msg, msg, false, callbacks));
 
         while(is_blocking) {
 
-            grbl.on_execute_realtime(state_get());
+            task_execute(false);
 
             switch(state) {
 
@@ -293,12 +314,12 @@ static bool modbus_send_rtu (modbus_message_t *msg, const modbus_callbacks_t *ca
                     if(packet->callbacks.on_rx_timeout)
                         packet->callbacks.on_rx_timeout(ModBus_Timeout, packet->msg.context);
                     if(!(is_blocking = packet->callbacks.retries > 0))
-                        stats.no_rx = stream.get_rx_buffer_count() == 0;
+                        stats.no_rx &= stream.get_rx_buffer_count() == 0;
                     break;
 
                 case ModBus_Exception:
                     if(packet->callbacks.on_rx_exception)
-                        packet->callbacks.on_rx_exception((uint8_t)exception_code, packet->msg.context);
+                        packet->callbacks.on_rx_exception((uint8_t)packet->exception, packet->msg.context);
                     is_blocking = packet->callbacks.retries > 0;
                     break;
 
@@ -334,17 +355,19 @@ static bool modbus_send_rtu (modbus_message_t *msg, const modbus_callbacks_t *ca
         if(head->next != tail) {
             add_message((queue_entry_t *)head, msg, true, callbacks);
             head = head->next;
-        }
-    }
+        } else
+            return false;
+    } else
+        return false;
 
     return !block;
 }
 
-FLASHMEM static void modbus_reset (void)
+FLASHMEM static void modbus_rtu_reset (bool abort)
 {
     while(spin_lock);
 
-    if(sys.abort) {
+    if(abort) {
 
         if(packet) {
             memset((void *)&packet->callbacks, 0, sizeof(modbus_callbacks_t));
@@ -352,7 +375,7 @@ FLASHMEM static void modbus_reset (void)
         }
 
         tail = head;
-        silence_until = hal.get_elapsed_ticks() + 500;
+        silence_until = hal.get_elapsed_ticks() + modbus.rx_timeout + silence_timeout;
         state = ModBus_Silent;
 
         stream.flush_tx_buffer();
@@ -360,11 +383,9 @@ FLASHMEM static void modbus_reset (void)
     }
 
     if(state == ModBus_Retry) {
-        silence_until = hal.get_elapsed_ticks() + 500;
+        silence_until = hal.get_elapsed_ticks() + modbus.rx_timeout + silence_timeout;
         state = ModBus_Silent;
     }
-
-    driver_reset();
 }
 
 FLASHMEM static uint32_t get_baudrate (uint32_t rate)
@@ -458,7 +479,7 @@ FLASHMEM static void onReportOptions (bool newopt)
     on_report_options(newopt);
 
     if(!newopt)
-        report_plugin("MODBUS", "0.23");
+        report_plugin("MODBUS", "0.25");
 }
 
 static bool modbus_rtu_isup (void)
@@ -518,7 +539,7 @@ FLASHMEM static bool claim_stream (io_stream_properties_t const *sstream, void *
             claimed->set_enqueue_rt_handler(stream_buffer_all);
 
             stream.set_baud_rate = claimed->set_baud_rate;
-            stream.set_format = claimed->set_format;                              //!< Optional handler for setting the stream format.
+            stream.set_format = claimed->set_format;
             stream.get_tx_buffer_count = claimed->get_tx_buffer_count;
             stream.get_rx_buffer_count = claimed->get_rx_buffer_count;
             stream.write = claimed->write_n;
@@ -568,7 +589,8 @@ FLASHMEM void modbus_rtu_init (int8_t instance, int8_t dir_aux)
         .flush_queue = modbus_rtu_flush_queue,
         .set_silence = modbus_rtu_set_silence,
         .send = modbus_send_rtu,
-        .is_busy = modbus_is_busy
+        .is_busy = modbus_is_busy,
+        .reset = modbus_rtu_reset
     };
 
     static setting_details_t setting_details = {
@@ -582,7 +604,7 @@ FLASHMEM void modbus_rtu_init (int8_t instance, int8_t dir_aux)
     };
 
     PROGMEM static const sys_command_t command_list[] = {
-        {"MODBUSSTATS", report_stats, { .allow_blocking = On }, { .str = "output Modbus RTU statistics" } },
+        { "MODBUSSTATS", report_stats, { .allow_blocking = On }, { .str = "output Modbus RTU statistics" } },
     };
 
     static sys_commands_t commands = {
@@ -599,22 +621,20 @@ FLASHMEM void modbus_rtu_init (int8_t instance, int8_t dir_aux)
             xbar_t *dir_pin; // TODO: move to top and use for direct access
             io_port_cfg_t d_out;
 
-            ioports_cfg(&d_out, Port_Digital, Port_Output);
+            if(ioports_cfg(&d_out, Port_Digital, Port_Output)->n_ports) {
 
-            dir_port = dir_aux != -1 ? dir_aux : (d_out.n_ports ? d_out.n_ports - 1 : IOPORT_UNASSIGNED);
+                dir_port = dir_aux != -1 ? dir_aux : d_out.n_ports - 1;
 
-            if((dir_pin = d_out.claim(&d_out, &dir_port, NULL, (pin_cap_t){}))) {
-                stream.set_direction = modbus_set_direction;
-                ioport_set_function(dir_pin, Output_RS485_Direction, NULL);
+                if((dir_pin = d_out.claim(&d_out, &dir_port, NULL, (pin_cap_t){}))) {
+                    stream.set_direction = modbus_set_direction;
+                    ioport_set_function(dir_pin, Output_RS485_Direction, NULL);
+                }
             }
 
             hal.driver_cap.modbus_rtu = !!stream.set_direction;
         }
 
         if((hal.driver_cap.modbus_rtu = hal.driver_cap.modbus_rtu && task_add_systick(modbus_poll, NULL))) {
-
-            driver_reset = hal.driver_reset;
-            hal.driver_reset = modbus_reset;
 
             on_report_options = grbl.on_report_options;
             grbl.on_report_options = onReportOptions;

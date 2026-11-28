@@ -28,6 +28,7 @@
 #include "hal.h"
 #include "motion_control.h"
 #include "state_machine.h"
+#include "task.h"
 #include "override.h"
 
 extern void gc_tool_changed (void);
@@ -260,7 +261,8 @@ void state_set (sys_state_t new_state)
                     plan_block_t *block;
                     if((block = plan_get_current_block())) {
                         sys_state = new_state;
-                        sys.steppers_deenergize = false;    // Cancel stepper deenergize if pending.
+                        sys.steppers_deenergize = false;    // Cancel stepper deenergize if pending
+                        sys.step_control.end_motion = Off;  // and allow st_prep_buffer() to run.
                         st_prep_buffer();                   // Initialize step segment buffer before beginning cycle.
                         if(block->spindle.state.synchronized) {
 
@@ -275,7 +277,7 @@ void state_set (sys_state_t new_state)
 
                                 while(index != block->spindle.hal->get_data(SpindleData_Counters)->index_count) {
 
-                                    grbl.on_execute_realtime(sys_state);
+                                    task_execute(false);
 
                                     if(hal.get_elapsed_ticks() - ms > 5000) {
                                         system_raise_alarm(Alarm_Spindle);
@@ -370,12 +372,12 @@ void state_set (sys_state_t new_state)
 // Suspend manager. Controls spindle overrides in hold states.
 FLASHMEM void state_suspend_manager (void)
 {
-    if(stateHandler != state_await_resume || !gc_spindle_get(0)->state.on)
+    spindle_t *spindle = &restore_condition.spindle[restore_condition.spindle_num];
+
+    if(stateHandler != state_await_resume || !gc_spindle_get(0)->state.on || (spindle->hal && spindle->hal->param->option.restore_rpm))
         return;
 
     if(sys.override.spindle_stop.value) {
-
-        spindle_t *spindle = &restore_condition.spindle[restore_condition.spindle_num];
 
         // Handles beginning of spindle stop
         if(sys.override.spindle_stop.initiate) {
@@ -399,9 +401,9 @@ FLASHMEM void state_suspend_manager (void)
                 grbl.on_override_changed(OverrideChanged_SpindleState);
         }
 
-    } else if(sys.step_control.update_spindle_rpm && restore_condition.spindle[0].hal->get_state(restore_condition.spindle[0].hal).on) {
+    } else if(sys.step_control.update_spindle_rpm && spindle->hal && spindle->hal->get_state(spindle->hal).on) {
         // Handles spindle state during hold. NOTE: Spindle speed overrides may be altered during hold state.
-        state_spindle_restore(&restore_condition.spindle[restore_condition.spindle_num], settings.spindle.on_delay);
+        state_spindle_restore(spindle, settings.spindle.on_delay);
         sys.step_control.update_spindle_rpm = Off;
     }
 }
@@ -414,7 +416,8 @@ FLASHMEM void state_suspend_manager (void)
  */
 static void state_noop (uint_fast16_t rt_exec)
 {
-    // Do nothing - state change requests are handled elsewhere or ignored.
+    if((rt_exec & EXEC_SLEEP) && sys_state == STATE_ALARM)
+        state_set(STATE_SLEEP);
 }
 
 /*! /brief Waits for idle actions and executes them by switching to the appropriate sys_state.
@@ -447,7 +450,7 @@ static void state_cycle (uint_fast16_t rt_exec)
         hal.stream.suspend_read(true); // Block reading from input stream until tool change state is acknowledged
 
     if (rt_exec & EXEC_CYCLE_COMPLETE)
-        state_set(gc_state.tool_change ? STATE_TOOL_CHANGE : STATE_IDLE);
+        state_set(gc_state.flags.tool_change ? STATE_TOOL_CHANGE : STATE_IDLE);
 
     if (rt_exec & (EXEC_MOTION_CANCEL|EXEC_MOTION_CANCEL_FAST)) {
         st_update_plan_block_parameters(!!(rt_exec & EXEC_MOTION_CANCEL_FAST));  // Notify stepper module to recompute for hold deceleration.
@@ -465,16 +468,17 @@ static void state_cycle (uint_fast16_t rt_exec)
 FLASHMEM static void state_await_toolchanged (uint_fast16_t rt_exec)
 {
     if(rt_exec & EXEC_CYCLE_START) {
-        if(!gc_state.tool_change) {
+
+        if(!gc_state.flags.tool_change) {
 
             if(hal.stream.suspend_read)
                 hal.stream.suspend_read(false); // Tool change complete, restore "normal" stream input.
 
             gc_tool_changed();
         }
-        pending_state = gc_state.tool_change ? STATE_TOOL_CHANGE : STATE_IDLE;
+
         state_set(STATE_IDLE);
-        state_set(STATE_CYCLE);
+        state_set(!gc_state.flags.tool_change && hal.signals_cap.safety_door_ajar && hal.control.get_state().safety_door_ajar ? STATE_SAFETY_DOOR : STATE_CYCLE);
         // Force a status report to let the sender know tool change is completed.
         system_set_exec_state_flag(EXEC_STATUS_REPORT);
     }
@@ -497,7 +501,7 @@ FLASHMEM static void state_await_motion_cancel (uint_fast16_t rt_exec)
 
         if(sys.alarm_pending)
             system_set_exec_alarm(sys.alarm_pending);
-        else if(gc_state.tool_change)
+        else if(gc_state.flags.tool_change)
             state_set(STATE_TOOL_CHANGE);
     }
 }
@@ -511,7 +515,7 @@ FLASHMEM static void state_await_hold (uint_fast16_t rt_exec)
         bool handler_changed = false;
 
         plan_cycle_reinitialize();
-        sys.step_control.flags = 0;
+        sys.step_control.flags &= (step_control_t){ .end_motion = On }.flags;
 
         if(sys.alarm_pending)
             system_set_exec_alarm(sys.alarm_pending);
@@ -535,7 +539,7 @@ FLASHMEM static void state_await_hold (uint_fast16_t rt_exec)
 
                 // Parking requires parking axis homed, the current location not exceeding the
                 // parking target location, and laser mode disabled.
-                if (settings.parking.flags.enabled && !sys.override.control.parking_disable && gc_spindle_get(0)->hal->cap.laser) {
+                if(settings.parking.flags.enabled && !(sys.override.control.parking_disable || gc_spindle_get(0)->hal->cap.laser)) {
 
                     // Get current position and store as restore location.
                     if (!park.flags.active) {
@@ -549,6 +553,7 @@ FLASHMEM static void state_await_hold (uint_fast16_t rt_exec)
                         bool await_motion;
 
                         handler_changed = true;
+                        sys.step_control.flags = 0;
                         stateHandler = state_await_waypoint_retract;
 
                         // Copy current location to park target and calculate retract waypoint if not restarting.
@@ -593,6 +598,18 @@ FLASHMEM static void state_await_hold (uint_fast16_t rt_exec)
                     sys.parking_state = hal.control.get_state().safety_door_ajar ? Parking_DoorAjar : Parking_DoorClosed;
                 }
                 sys.flags.is_parking = false;
+                break;
+
+            case STATE_HOLD:
+                {
+                    spindle_t *spindle;
+                    if((spindle = &restore_condition.spindle[restore_condition.spindle_num])->hal && settings.flags.set_rpm_0_during_hold) {
+                        if(spindle->state.on && !(spindle->hal->cap.laser && spindle->state.ccw)) {
+                            spindle->hal->param->option.restore_rpm = settings.flags.restore_after_feed_hold;
+                            spindle->hal->set_state(spindle->hal, spindle->state, spindle->hal->rpm_min);
+                        }
+                    }
+                }
                 break;
 
             default:
@@ -674,18 +691,19 @@ FLASHMEM static void state_await_resume (uint_fast16_t rt_exec)
                 break;
 
             default:
-                if (!settings.flags.restore_after_feed_hold) {
+                if(!settings.flags.restore_after_feed_hold) {
                     if (!restore_condition.spindle[restore_condition.spindle_num].hal->get_state(restore_condition.spindle[restore_condition.spindle_num].hal).on)
                         gc_spindle_off();
                     sys.override.spindle_stop.value = 0; // Clear spindle stop override states
                 } else {
 
-                    if (restore_condition.spindle[restore_condition.spindle_num].state.on != restore_condition.spindle[restore_condition.spindle_num].hal->get_state(restore_condition.spindle[restore_condition.spindle_num].hal).on) {
+                    spindle_t *spindle;
+                    if((spindle = &restore_condition.spindle[restore_condition.spindle_num])->hal && (spindle->hal->param->option.restore_rpm || spindle->state.on != spindle->hal->get_state(spindle->hal).on)) {
                         grbl.report.feedback_message(Message_SpindleRestore);
-                        state_spindle_restore(&restore_condition.spindle[restore_condition.spindle_num], settings.spindle.on_delay);
+                        state_spindle_restore(spindle, settings.spindle.on_delay);
                     }
 
-                    if (restore_condition.coolant.value != hal.coolant.get_state().value) {
+                    if(restore_condition.coolant.value != hal.coolant.get_state().value) {
                         // NOTE: Laser mode will honor this delay. An exhaust system is often controlled by coolant signals.
                         coolant_restore(restore_condition.coolant, settings.coolant.on_delay);
                         gc_coolant(restore_condition.coolant);

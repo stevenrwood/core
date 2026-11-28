@@ -29,10 +29,7 @@
 #include "motion_control.h"
 #include "protocol.h"
 #include "state_machine.h"
-
-#if NGC_PARAMETERS_ENABLE
 #include "ngc_params.h"
-#endif
 
 #if NGC_EXPRESSIONS_ENABLE
 #include "ngc_expr.h"
@@ -47,47 +44,14 @@
 // value when converting a float (7.2 digit precision) to an integer.
 #define MAX_LINE_NUMBER 10000000
 
-#define MACH3_SCALING
+#ifndef MACH3_SCALING
+#define MACH3_SCALING 1
+#endif
 
 // Do not change, must be same as axis indices
 #define I_VALUE X_AXIS
 #define J_VALUE Y_AXIS
 #define K_VALUE Z_AXIS
-
-// Define modal groups internal bitfield for checking multiple command violations and tracking the
-// type of command that is called in the block. A modal group is a group of g-code commands that are
-// mutually exclusive, or cannot exist on the same line, because they each toggle a state or execute
-// a unique motion. These are defined in the NIST RS274-NGC v3 g-code standard, available online,
-// and are similar/identical to other g-code interpreters by manufacturers (Haas,Fanuc,Mazak,etc).
-typedef union {
-    uint32_t mask;
-    struct {
-        uint32_t G0 :1, //!< [G4,G10,G28,G28.1,G30,G30.1,G53,G92,G92.1,G92.2,G92.3] Non-modal
-                 G1 :1, //!< [G0,G1,G2,G3,G33,G33.1,G38.2,G38.3,G38.4,G38.5,G76,G80,G81,G82,G83,G84,G85,G86,G89] Motion
-                 G2 :1, //!< [G17,G18,G19] Plane selection
-                 G3 :1, //!< [G90,G91] Distance mode
-                 G4 :1, //!< [G91.1] Arc IJK distance mode
-                 G5 :1, //!< [G93,G94,G95] Feed rate mode
-                 G6 :1, //!< [G20,G21] Units
-                 G7 :1, //!< [G40,G41,G41.1,G42,G42.1] Cutter radius compensation mode. ONLY G40 SUPPORTED.
-                 G8 :1, //!< [G43,G43.1,G49] Tool length offset
-                G10 :1, //!< [G98,G99] Return mode in canned cycles
-                G11 :1, //!< [G50,G51] Scaling
-                G12 :1, //!< [G54,G55,G56,G57,G58,G59,G59.1,G59.2,G59.3] Coordinate system selection (14)
-                G13 :1, //!< [G61] Control mode (15)
-                G14 :1, //!< [G96,G97] Spindle Speed Mode (13)
-                G15 :1, //!< [G7,G8] Lathe Diameter Mode
-                G16 :1, //!< [G65,G66,G67,M98] Macro call (12)
-
-                 M4 :1, //!< [M0,M1,M2,M30,M99] Stopping
-                 M5 :1, //!< [M62,M63,M64,M65,M66,M67,M68] Aux I/O
-                 M6 :1, //!< [M6] Tool change
-                 M7 :1, //!< [M3,M4,M5] Spindle turning
-                 M8 :1, //!< [M7,M8,M9] Coolant control
-                 M9 :1, //!< [M49,M50,M51,M53,M56] Override control
-                M10 :1; //!< User defined M commands
-    };
-} modal_groups_t;
 
 typedef struct {
     modal_groups_t command;
@@ -131,27 +95,21 @@ DCRAM parser_state_t gc_state;
 
 m98_macro_t *m98_macros = NULL;
 static tool_data_t *pending_tool = NULL;
-static output_command_t *output_commands = NULL; // Linked list
-static scale_factor_t scale_factor = {
-    .ijk[X_AXIS] = 1.0f,
-    .ijk[Y_AXIS] = 1.0f,
-    .ijk[Z_AXIS] = 1.0f
-#ifdef A_AXIS
-  , .ijk[A_AXIS] = 1.0f
+static volatile output_command_t *output_commands = NULL; // Linked list
+static settings_changed_ptr on_settings_changed = NULL;
+
+#if CUTTER_COMP_ENABLE && !(defined(PLATFORMIO) && defined(ARDUINO))
+
+FLASHMEM __attribute__((weak)) void cc_init (void)
+{
+}
+
+FLASHMEM __attribute__((weak)) bool cc_enable (gc_ccomp_t *comp_data, plane_t plane, coord_data_t *position)
+{
+    return comp_data->side == CComp_Off;
+}
+
 #endif
-#ifdef B_AXIS
-  , .ijk[B_AXIS] = 1.0f
-#endif
-#ifdef C_AXIS
-  , .ijk[C_AXIS] = 1.0f
-#endif
-#ifdef U_AXIS
-  , .ijk[U_AXIS] = 1.0f
-#endif
-#ifdef V_AXIS
-  , .ijk[V_AXIS] = 1.0f
-#endif
-};
 
 // Simple hypotenuse computation function.
 inline static float hypot_f (float x, float y)
@@ -162,6 +120,26 @@ inline static float hypot_f (float x, float y)
 inline static bool motion_is_lasercut (motion_mode_t motion)
 {
     return motion == MotionMode_Linear || motion == MotionMode_CwArc || motion == MotionMode_CcwArc || motion == MotionMode_CubicSpline || motion == MotionMode_QuadraticSpline;
+}
+
+inline static spindle_t *spindle_is_laser (spindle_t *spindle)
+{
+#if N_SYS_SPINDLE > 1
+    if(spindle == NULL) {
+        uint_fast8_t idx = N_SYS_SPINDLE;
+        do {
+            idx--;
+            if(gc_state.modal.spindle[idx].hal && gc_state.modal.spindle[idx].hal->cap.laser)
+                return &gc_state.modal.spindle[idx];
+        } while(idx);
+        return NULL;
+    } else if(!spindle->hal->cap.laser)
+        return NULL;
+
+    return spindle;
+#else
+    return spindle && spindle->hal->cap.laser ? spindle : NULL;
+#endif
 }
 
 inline static bool no_word_value (char letter)
@@ -236,27 +214,30 @@ FLASHMEM static void override_restore (spindle_t *spindle, int32_t spindle_id, g
     mc_override_ctrl_update(gc_state.modal.override_ctrl);
 }
 
-FLASHMEM static void set_scaling (float factor)
+FLASHMEM static bool set_scaling (gc_modal_t *modal, float factor)
 {
     uint_fast8_t idx = N_AXIS;
-    axes_signals_t state = gc_get_g51_state();
+    bool changed = false;
 
     do {
-        scale_factor.ijk[--idx] = factor;
-#ifdef MACH3_SCALING
-        scale_factor.xyz[idx] = 0.0f;
+        changed = modal->scale_factor.ijk.values[--idx] != factor;
+        modal->scale_factor.ijk.values[idx] = factor;
+#if MACH3_SCALING
+        modal->scale_factor.xyz.values[idx] = 0.0f;
 #endif
     } while(idx);
 
-    gc_state.modal.scaling_active = factor != 1.0f;
+    modal->scaling_active = factor != 1.0f;
 
-    if(state.value != gc_get_g51_state().value)
+    if(changed)
         report_add_realtime(Report_Scaling);
+
+    return changed;
 }
 
 float *gc_get_scaling (void)
 {
-    return scale_factor.ijk;
+    return gc_state.modal.scale_factor.ijk.values;
 }
 
 axes_signals_t gc_get_g51_state (void)
@@ -266,7 +247,7 @@ axes_signals_t gc_get_g51_state (void)
 
     do {
         scaled.value <<= 1;
-        if(scale_factor.ijk[--idx] != 1.0f)
+        if(gc_state.modal.scale_factor.ijk.values[--idx] != 1.0f)
             scaled.value |= 0x01;
 
     } while(idx);
@@ -410,7 +391,7 @@ FLASHMEM axes_signals_t gc_claim_axis_words (parser_block_t *gc_block, axes_sign
     do {
         idx--;
         if(gc_block->words.mask & wordmap[idx].mask) {
-            if(validate.mask == 0 || (bit_true(validate.mask, bit(idx)) && !isnan(gc_block->values.xyz[idx]))) {
+            if(validate.mask == 0 || (bit_istrue(validate.mask, bit(idx)) && !isnan(gc_block->values.xyz[idx]))) {
                 bit_true(axes.mask, bit(idx));
                 gc_block->words.mask &= ~wordmap[idx].mask;
             }
@@ -437,8 +418,6 @@ float gc_get_accel_factor (uint8_t profile)
 }
 
 #endif // ENABLE_ACCELERATION_PROFILES
-
-#if NGC_PARAMETERS_ENABLE
 
 FLASHMEM static parameter_words_t macro_arguments_push (gc_values_t *values, parameter_words_t words, gc_values_t *target)
 {
@@ -504,7 +483,7 @@ FLASHMEM static parameter_words_t macro_arguments_push (gc_values_t *values, par
 
     while(words.mask) {
         if((words.mask & 1) && offset[idx]) {
-            g65_words.value |= (1 << idx);
+            g65_words.value |= (1UL << idx);
             if(target)
                 *(float *)((uint8_t *)target + offset[idx]) = *(float *)((uint8_t *)values + offset[idx]);
             else
@@ -557,6 +536,15 @@ FLASHMEM static modal_restore_actions_t *get_state_restore_commands (gc_modal_t 
 
         // G7 not supported: G40,G41,G41.1,G42,G42.1
 
+#if CUTTER_COMP_ENABLE
+        // G7: G40,G41,G41.1,G42,G42.1
+        if((actions.command.G7 = modal->cutter_comp.side != snapshot->modal.cutter_comp.side ||
+                                 modal->cutter_comp.radius != snapshot->modal.cutter_comp.radius)) // ?? use memcmp
+            memcpy(&modal->cutter_comp, &snapshot->modal.cutter_comp, sizeof(gc_ccomp_t));
+#else
+        // G7 not supported: G40,G41,G41.1,G42,G42.1
+#endif
+
         // G43,G43.1,G49
         if((actions.command.G8 = modal->tool_offset_mode != snapshot->modal.tool_offset_mode))
             modal->tool_offset_mode = snapshot->modal.tool_offset_mode;
@@ -595,6 +583,9 @@ FLASHMEM static modal_restore_actions_t *get_state_restore_commands (gc_modal_t 
         // M50-M53
         if((actions.command.M9 = modal->override_ctrl.value != snapshot->modal.override_ctrl.value))
             modal->override_ctrl.value = sys.override.control.value = snapshot->modal.override_ctrl.value;
+
+        if(grbl.on_modal_state_action)
+            grbl.on_modal_state_action(ModalState_Restore, actions.command, snapshot);
     }
 
     return &actions;
@@ -611,12 +602,19 @@ FLASHMEM bool gc_modal_state_restore (gc_modal_snapshot_t *snapshot)
 
         gc_state.feed_rate = snapshot->modal.feed_rate;
         sys.override.control = snapshot->modal.override_ctrl;
-
-        if(actions->command.M9)
-            plan_feed_override(snapshot->override.feed_rate, snapshot->override.rapid_rate);
+        plan_feed_override(snapshot->override.feed_rate, snapshot->override.rapid_rate);
 
         if(actions->command.M8)
             coolant_restore(gc_state.modal.coolant, settings.coolant.on_delay);
+
+#if CUTTER_COMP_ENABLE
+        if(actions->command.G7) { // ?? add state validation++
+            plane_t plane;
+            gc_get_plane_data(&plane, gc_state.modal.plane_select);
+            if(!cc_enable(&gc_state.modal.cutter_comp, plane, (coord_data_t *)gc_state.position))
+                return false;
+        }
+#endif
 
         if(actions->command.G12) {
             report_add_realtime(Report_GWCO);
@@ -637,8 +635,6 @@ FLASHMEM bool gc_modal_state_restore (gc_modal_snapshot_t *snapshot)
 
     return ok;
 }
-
-#endif // NGC_PARAMETERS_ENABLE
 
 FLASHMEM static m98_macro_t *macro_find (macro_id_t id)
 {
@@ -705,17 +701,13 @@ FLASHMEM static status_code_t macro_add (macro_id_t id, line_number_t line_numbe
 
 FLASHMEM static status_code_t macro_call (macro_id_t macro, line_number_t line_number, parameter_words_t args, uint8_t repeats)
 {
-#if NGC_PARAMETERS_ENABLE
-    ngc_named_param_set("_value", 0.0f);
-    ngc_named_param_set("_value_returned", 0.0f);
-#endif
+    status_code_t status;
 
-    status_code_t status = grbl.on_macro_execute(macro, line_number, args, repeats);
+    ngc_set_return_value(0.0f, false);
 
-#if NGC_PARAMETERS_ENABLE
-    if(status != Status_Handled)
+    if((status = grbl.on_macro_execute(macro, line_number, args, repeats)) != Status_Handled)
         ngc_call_pop();
-#endif
+
     return status == Status_Unhandled ? Status_GcodeValueOutOfRange : (status == Status_Handled ? Status_OK : status);
 }
 
@@ -726,13 +718,17 @@ static status_code_t gc_at_exit (status_code_t status)
         pending_tool = NULL;
         gc_state.g43_pending = (tool_id_t)-1;
 
+        if(gc_state.message) {
+            free(gc_state.message);
+            gc_state.message = NULL;
+        }
+
+
         // Clear any pending output commands
-        gc_clear_output_commands(output_commands);
+        output_commands = gc_clear_output_commands(output_commands);
 
         // Clear any registered M98 macros
         macros_clear();
-
-#if NGC_PARAMETERS_ENABLE
 
         // Clear the G66 arguments stack
         while(gc_state.g66_args) {
@@ -740,12 +736,32 @@ static status_code_t gc_at_exit (status_code_t status)
             free(gc_state.g66_args);
             gc_state.g66_args = args;
         }
-
-#endif
     }
 
     return status;
 }
+
+static void onSettingsChanged (settings_t *settings, settings_changed_flags_t changed)
+{
+    if(changed.spindle || changed.restore_defaults)
+        gc_spindle_off();
+
+    on_settings_changed(settings, changed);
+}
+
+#if N_SPINDLE > 1 && N_SYS_SPINDLE == 1
+
+static on_spindle_selected_ptr on_spindle_selected;
+
+static void onSpindleSelected (spindle_ptrs_t *spindle)
+{
+    if(on_spindle_selected)
+        on_spindle_selected(spindle);
+
+    gc_state.modal.spindle[0].hal = spindle;
+}
+
+#endif
 
 FLASHMEM void gc_init (bool stop)
 {
@@ -766,6 +782,10 @@ FLASHMEM void gc_init (bool stop)
             if(settings.flags.tool_persistent)
                 gc_state.tool->tool_id = settings.tool_id;
         }
+#if CUTTER_COMP_ENABLE
+        grbl.mc_line = mc_line;
+        grbl.mc_arc = mc_arc;
+#endif
     } else {
 
         coord_data_t tlo;
@@ -788,14 +808,41 @@ FLASHMEM void gc_init (bool stop)
     }
 #endif
 
+    if(on_settings_changed == NULL) {
+        on_settings_changed = grbl.on_settings_changed;
+        grbl.on_settings_changed = onSettingsChanged;
+    }
+
+#if N_SPINDLE > 1 && N_SYS_SPINDLE == 1
+
+    if(on_spindle_selected == NULL) {
+        on_spindle_selected = grbl.on_spindle_selected;
+        grbl.on_spindle_selected = onSpindleSelected;
+    }
+
+#endif
+
     // Clear any pending output commands etc...
     gc_at_exit(Status_UserException);
 
     gc_state.modal.override_ctrl = sys.override.control;    // Load default override status
     gc_state.spindle = &gc_state.modal.spindle[0];
-    gc_state.modal.spindle[0].hal = spindle_get(0);
+    gc_state.modal.spindle[0].hal = spindle_get(-1);
 
-    set_scaling(1.0f);
+//    if(settings.flags.lathe_mode)
+//        gc_state.modal.plane_select = PlaneSelect_ZX;
+
+    set_scaling(&gc_state.modal, 1.0f);
+
+#if CUTTER_COMP_ENABLE
+
+    plane_t plane;
+    gc_get_plane_data(&plane, gc_state.modal.plane_select);
+
+    cc_init();
+    cc_enable(&gc_state.modal.cutter_comp, plane, (coord_data_t *)gc_state.position);
+
+#endif
 
     // Load default G54 coordinate system.
     if (!settings_read_coord_data(gc_state.modal.g5x_offset.id, &gc_state.modal.g5x_offset.data))
@@ -816,15 +863,11 @@ FLASHMEM void gc_init (bool stop)
 #if NGC_EXPRESSIONS_ENABLE
     ngc_flowctrl_init();
 #endif
-#if NGC_PARAMETERS_ENABLE
     ngc_params_init();
-#endif
 #if ENABLE_ACCELERATION_PROFILES
     gc_state.modal.acceleration_factor = gc_get_accel_factor(0); // Initialize machine with default
 #endif
 
-//    if(settings.flags.lathe_mode)
-//        gc_state.modal.plane_select = PlaneSelect_ZX;
 
     if(grbl.on_parser_init)
         grbl.on_parser_init(&gc_state);
@@ -846,7 +889,7 @@ inline static bool is_single_spindle_block (parser_block_t *gc_block, modal_grou
 // Driver support for pulsing the laser on signal is required for this to work.
 FLASHMEM bool gc_laser_ppi_enable (uint_fast16_t ppi, uint_fast16_t pulse_length)
 {
-    gc_state.is_laser_ppi_mode = ppi > 0 && pulse_length > 0;
+    gc_state.flags.is_laser_ppi_mode = ppi > 0 && pulse_length > 0;
 
     return grbl.on_laser_ppi_enable && grbl.on_laser_ppi_enable(ppi, pulse_length);
 }
@@ -871,6 +914,7 @@ FLASHMEM void gc_spindle_off (void)
     report_add_realtime(Report_Spindle);
 }
 
+
 FLASHMEM void gc_coolant (coolant_state_t state)
 {
     gc_state.modal.coolant = state;
@@ -894,8 +938,9 @@ FLASHMEM static tool_data_t *tool_get_pending (tool_id_t tool_id, char **message
         tool_table_entry_t *tool = grbl.tool_table.get_tool(tool_id);
 
         if(message && tool->name) {
-            if((*message = malloc(strlen(tool->name) + 1)))
-                strcpy(*message, tool->name);
+            char *tmp;
+            if((tmp = realloc(*message, strlen(tool->name) + 1)))
+                strcpy((*message = tmp), tool->name);
         }
 
         return tool->data;
@@ -984,14 +1029,14 @@ FLASHMEM static bool add_output_command (output_command_t *command)
 {
     output_command_t *add_cmd;
 
-    if((add_cmd = malloc(sizeof(output_command_t)))) {
+    if((add_cmd = calloc(1, sizeof(output_command_t)))) {
 
         memcpy(add_cmd, command, sizeof(output_command_t));
 
         if(output_commands == NULL)
             output_commands = add_cmd;
         else {
-            output_command_t *cmd = output_commands;
+            output_command_t *cmd = (output_command_t *)output_commands;
             while(cmd->next)
                 cmd = cmd->next;
             cmd->next = add_cmd;
@@ -1002,13 +1047,15 @@ FLASHMEM static bool add_output_command (output_command_t *command)
 }
 
 // Free linked list of output commands
-FLASHMEM void gc_clear_output_commands (output_command_t *cmd)
+FLASHMEM output_command_t *gc_clear_output_commands (volatile output_command_t *cmd)
 {
     while(cmd) {
         output_command_t *next = cmd->next;
-        free(cmd);
+        free((void *)cmd);
         cmd = next;
     }
+
+    return NULL;
 }
 
 static gc_thread_data thread;
@@ -1041,15 +1088,16 @@ FLASHMEM static status_code_t init_sync_motion (plan_line_data_t *pl_data, float
 }
 
 // Output and free previously allocated message
-FLASHMEM void gc_output_message (char *message)
+// NOTE: parameter is void* to match foreground task signature.
+FLASHMEM void gc_output_message (void *message)
 {
     if(message) {
 
         if(grbl.on_gcode_message)
-            grbl.on_gcode_message(message);
+            grbl.on_gcode_message((char *)message);
 
-        if(*message)
-            report_message(message, Message_Plain);
+        if(*(char *)message)
+            report_message((char *)message, Message_Plain);
 
         free(message);
     }
@@ -1121,8 +1169,12 @@ char *gc_normalize_block (char *block, status_code_t *status, char **message)
                         }
                     }
 
-                    if(*comment && (message == NULL || *message == NULL) && grbl.on_gcode_comment)
-                        *status = grbl.on_gcode_comment(comment);
+                    if(*comment && (message == NULL || *message == NULL) && grbl.on_gcode_comment) {
+                        if((*status = grbl.on_gcode_comment(comment)) != Status_OK) {
+                            *block = '\0';
+                            return block;
+                        }
+                    }
                 }
                 comment = NULL;
                 break;
@@ -1138,6 +1190,24 @@ char *gc_normalize_block (char *block, status_code_t *status, char **message)
     *s2 = '\0';
 
     return block;
+}
+
+FLASHMEM void gc_filestream_changed (vfs_file_t *file)
+{
+    static vfs_file_t *prev;
+
+    if(!prev)
+        gc_state.file = NULL;
+
+    if(file == NULL)
+        gc_state.flags.file_stream = false;
+
+    prev = file;
+}
+
+inline static int32_t cv (int32_t int_value, uint_fast16_t mantissa)
+{
+    return int_value * 10 + (mantissa ? mantissa / 10 : 0);
 }
 
 // Parses and executes one block (line) of 0-terminated G-Code.
@@ -1186,6 +1256,18 @@ status_code_t gc_execute_block (char *block)
         .o = On,
     };
 
+    PROGMEM static const parameter_words_t g76_words = {
+        .e = On,
+        .h = On,
+        .i = On,
+        .j = On,
+        .k = On,
+        .l = On,
+        .p = On,
+        .q = On,
+        .r = On
+    };
+
     PROGMEM static const modal_groups_t jog_groups = {
         .G0 = On,
         .G3 = On,
@@ -1225,8 +1307,6 @@ status_code_t gc_execute_block (char *block)
     };
 
 #endif
-
-    char *message = NULL;
     status_code_t status = Status_OK;
     struct {
         float f;
@@ -1235,37 +1315,47 @@ status_code_t gc_execute_block (char *block)
         float t;
     } single_meaning_value = {0};
 
-    bool fs_changed;
-    if((fs_changed = gc_state.file_stream ? hal.stream.file == NULL : hal.stream.file != NULL))
-        gc_state.file_stream = hal.stream.file != NULL;
+    // Initialize command and value words and parser flags variables.
+    modal_groups_t command_words = {0};         // Bitfield for tracking G and M command words. Also used for modal group violations.
+    parameter_words_t user_words = {0};         // User M-code words "taken"
+    gc_parser_flags_t gc_parser_flags = {       // Parser flags for handling special cases.
+        .check_mode = state_get() == STATE_CHECK_MODE
+    };
 
-    block = gc_normalize_block(block, &status, &message);
-    if(status != Status_OK)
+    if(gc_state.message) {
+        free(gc_state.message);
+        gc_state.message = NULL;
+    }
+
+    block = gc_normalize_block(block, &status, &gc_state.message);
+    if(status != Status_OK || (*block == '\0' && gc_state.message == NULL))
         RETURN(status);
+
+    if((gc_parser_flags.fs_changed = hal.stream.file != gc_state.file))
+        gc_state.flags.file_stream = (gc_state.file = hal.stream.file) != NULL;
 
     // Determine if the line is a program start/end marker.
     if(*block == CMD_PROGRAM_DEMARCATION && block[1] == '\0') {
 
-        *block = '\0';
-
-        if(gc_state.file_stream) {
-
-            if(!fs_changed && !gc_state.file_run)
+        if(gc_state.file) {
+            // TODO: fail if gc_state.stream_run is true?
+            if(!gc_parser_flags.fs_changed && (!gc_state.flags.file_run || ngc_call_level()))
                 status = Status_UnexpectedDemarcation;
-            else if(!(gc_state.file_run = fs_changed)) {
+            else if(!(gc_state.flags.file_run = gc_parser_flags.fs_changed)) {
                 protocol_buffer_synchronize(); // Empty planner buffer
                 grbl.report.feedback_message(Message_ProgramEnd);
                 if(grbl.on_program_completed) {
-                    bool check_mode = state_get() == STATE_CHECK_MODE;
-                    grbl.on_program_completed(ProgramFlow_EndPercent, check_mode);
-                    gc_state.file_stream = !check_mode;
+                    grbl.on_program_completed(ProgramFlow_EndPercent, gc_parser_flags.check_mode);
+                    gc_state.flags.file_stream = !gc_parser_flags.check_mode;
                 }
             }
         } else
-            gc_state.file_run = !gc_state.file_run;
+            gc_state.flags.stream_run = !gc_state.flags.stream_run;
 
         if(status == Status_OK && grbl.on_file_demarcate)
-            grbl.on_file_demarcate(gc_state.file_run);
+            grbl.on_file_demarcate(gc_state.flags.file_run || gc_state.flags.stream_run);
+
+        RETURN(status);
     }
 
   /* -------------------------------------------------------------------------------------
@@ -1279,10 +1369,9 @@ status_code_t gc_execute_block (char *block)
     memcpy(&gc_block.modal, &gc_state.modal, offsetof(gc_modal_t, tool_length_offset)); // Copy current modes
 
     int32_t spindle_id = 0;
-    bool spindle_event = false;
     axis_command_t axis_command = AxisCommand_None;
     io_mcode_t port_command = (io_mcode_t)0;
-    spindle_t *sspindle = gc_state.spindle;
+    spindle_t *sspindle = gc_state.spindle, *laser = NULL;
     plane_t plane;
     coord_system_t coord_system;
 
@@ -1290,10 +1379,6 @@ status_code_t gc_execute_block (char *block)
     axes_signals_t axis_words = {0};    // XYZ tracking
     ijk_words_t ijk_words = {0};        // IJK tracking
 
-    // Initialize command and value words and parser flags variables.
-    modal_groups_t command_words = {0};         // Bitfield for tracking G and M command words. Also used for modal group violations.
-    gc_parser_flags_t gc_parser_flags = {0};    // Parser flags for handling special cases.
-    parameter_words_t user_words = {0};         // User M-code words "taken"
 #if NGC_EXPRESSIONS_ENABLE
     bool skip_blocks = gc_state.skip_blocks && *block != 'N';   // Parse line number if present (first word) in blocks to be skipped.
 #endif
@@ -1301,10 +1386,17 @@ status_code_t gc_execute_block (char *block)
     if(*block != 'N' && hal.stream.file && grbl.on_line_number_assigned)
         gc_block.values.n = (int32_t)grbl.on_line_number_assigned((line_number_t)0);
 
+    if(gc_state.message && gc_parser_flags.check_mode) {
+        free(gc_state.message);
+        gc_state.message = NULL;
+    }
+
     if(*block == '\0') {
 
-        if(message)
-            gc_output_message(message);
+        if(gc_state.message) {
+            gc_output_message(gc_state.message);
+            gc_state.message = NULL;
+        }
 
         return Status_OK;
     }
@@ -1328,7 +1420,7 @@ status_code_t gc_execute_block (char *block)
     uint_fast8_t char_counter = gc_parser_flags.jog_motion ? 3 /* Start parsing after `$J=` */ : 0;
     char letter;
     float value;
-    uint32_t int_value = 0;
+    int32_t int_value = 0;
     uint_fast16_t mantissa = 0;
     user_mcode_type_t user_mcode = UserMCode_Unsupported;
     word_bit_t word_bit = { .parameter = {0}, .modal_group = {0} }; // Bit-value for assigning tracking variables
@@ -1436,8 +1528,10 @@ status_code_t gc_execute_block (char *block)
 
         if(letter == 'O') {
             value = NAN;
-            if((status = read_uint(block, &char_counter, &int_value)) != Status_OK)
+            uint32_t value;
+            if((status = read_uint(block, &char_counter, &value)) != Status_OK)
                 RETURN(status);
+            int_value = (int32_t)value;
         } else if(!read_float(block, &char_counter, &value)) {
             if(user_mcode == UserMCode_NoValueWords)    // Valueless parameters allowed for user defined M-codes.
                 value = NAN;                            // Parameter validation deferred to implementation.
@@ -1455,17 +1549,15 @@ status_code_t gc_execute_block (char *block)
         // we would simply need to change the mantissa to int16, but this add compiled flash space.
         // Maybe update this later.
         if(!isnan(value)) {
-            int_value = (uint32_t)truncf(value);
-            mantissa = (uint_fast16_t)roundf(100.0f * (value - int_value));
+            int_value = (int32_t)truncf(value);
+            mantissa = (uint_fast16_t)roundf(fabsf(100.0f * (value - (float)int_value)));
         }
         // NOTE: Rounding must be used to catch small floating point errors.
 
-#if NGC_PARAMETERS_ENABLE
         if(gc_state.g66_args && gc_state.g66_args->call == MacroCall_Modal1 && gc_state.g66_args->call_level == ngc_call_level()) {
             command_words.G16 = On;
             gc_block.macro_call = gc_state.g66_args->call;
         }
-#endif
 
         // Check if the g-code word is supported or errors due to modal group violations or has
         // been repeated in the g-code block. If ok, update the command or record its value.
@@ -1516,54 +1608,66 @@ status_code_t gc_execute_block (char *block)
                         break;
 
                     case 33: case 76:
-                        if(mantissa != 0)
-                            RETURN(Status_GcodeUnsupportedCommand); // [G33.1 not yet supported]
-                        if (axis_command)
+                        if(axis_command)
                             RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
+                        if(mantissa && !(int_value == 33 && mantissa == 10))
+                            RETURN(Status_GcodeUnsupportedCommand);
                         axis_command = AxisCommand_MotionMode;
                         word_bit.modal_group.G1 = On;
-                        gc_block.modal.motion = (motion_mode_t)int_value;
-//                        if(mantissa == 10)
-//                            gc_block.modal.motion = MotionMode_RigidTapping;
+                        gc_block.modal.motion = (motion_mode_t)cv(int_value, mantissa);
                         gc_block.modal.canned_cycle_active = false;
+                        mantissa = 0;
                         break;
 
                     case 38:
-                        if(!(hal.probe.get_state && ((mantissa == 20) || (mantissa == 30) || (mantissa == 40) || (mantissa == 50))))
+                        if(axis_command)
+                            RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
+                        if(!(hal.probe.get_state && (mantissa == 20 || mantissa == 30 || mantissa == 40 || mantissa == 50)))
                             RETURN(Status_GcodeUnsupportedCommand); // [probing not supported by driver or unsupported G38.x command]
-                        int_value += (mantissa / 10) + 100;
-                        mantissa = 0; // Set to zero to indicate valid non-integer G command.
-                        // No break. Continues to next line.
+                        word_bit.modal_group.G1 = On;
+                        gc_block.modal.motion = (motion_mode_t)cv(int_value, mantissa);
+                        gc_block.modal.canned_cycle_active = false;
+                        mantissa = 0;
+                        break;
 
                     case 0: case 1: case 2: case 3: case 5:
-
                         // Check for G0/1/2/3/38 being called with G10/28/30/92 on same block.
                         // * G43.1 is also an axis command but is not explicitly defined this way.
-                        if (axis_command)
+                        if(axis_command)
                             RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
+                        if(mantissa && !(int_value == 5 && mantissa == 10))
+                            RETURN(Status_GcodeUnsupportedCommand);
                         axis_command = AxisCommand_MotionMode;
                         // No break. Continues to next line.
 
                     case 80:
                         word_bit.modal_group.G1 = On;
-                        if(int_value == 5 && mantissa != 0) {
-                            if(mantissa == 10) {
-                                gc_block.modal.motion = MotionMode_QuadraticSpline;
-                                mantissa = 0; // Set to zero to indicate valid non-integer G command.
-                            } else
-                                RETURN(Status_GcodeUnsupportedCommand);
-                        } else
-                            gc_block.modal.motion = (motion_mode_t)int_value;
+                        gc_block.modal.motion = (motion_mode_t)cv(int_value, mantissa);
                         gc_block.modal.canned_cycle_active = false;
+                        mantissa = 0;
                         break;
 
+#if LATHE_UVW_OPTION && NGC_EXPRESSIONS_ENABLE
+                    case 70: case 71: case 72:
+                        if(axis_command)
+                            RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
+                        if(mantissa && !(int_value != 70 && (mantissa == 10 || mantissa == 20)))
+                            RETURN(Status_GcodeUnsupportedCommand);
+                        axis_command = AxisCommand_MotionMode;
+                        word_bit.modal_group.G1 = On;
+                        gc_block.modal.motion = (motion_mode_t)cv(int_value, mantissa);
+                        gc_block.modal.canned_cycle_active = false;
+                        mantissa = 0;
+                        break;
+#endif
+
                     case 73: case 81: case 82: case 83: case 84: case 85: case 86: case 89:
-                        if (axis_command)
+                        if(axis_command)
                             RETURN(Status_GcodeAxisCommandConflict); // [Axis word/command conflict]
                         axis_command = AxisCommand_MotionMode;
                         word_bit.modal_group.G1 = On;
                         gc_block.modal.canned_cycle_active = true;
-                        gc_block.modal.motion = (motion_mode_t)int_value;
+                        gc_block.modal.motion = (motion_mode_t)cv(int_value, 0);
                         gc_parser_flags.canned_cycle_change = gc_block.modal.motion != gc_state.modal.motion;
                         break;
 
@@ -1600,11 +1704,18 @@ status_code_t gc_execute_block (char *block)
                         gc_block.modal.units_imperial = int_value == 20;
                         break;
 
+#if CUTTER_COMP_ENABLE
+                    case 41: case 42:
+                        if((gc_block.modal.cutter_comp.dynamic = mantissa == 10))
+                            mantissa = 0; // Set to zero to indicate valid non-integer G command.
+                        // No break. Continues to next line.
+#endif
                     case 40:
+                        // NOTE: When cutter comp is not supported G40 still is since it often appear in g-code program headers to setup defaults.
                         word_bit.modal_group.G7 = On;
-                        // NOTE: Not required since cutter radius compensation is always disabled. Only here
-                        // to support G40 commands that often appear in g-code program headers to setup defaults.
-                        // gc_block.modal.cutter_comp = CUTTER_COMP_DISABLE; // G40
+#if CUTTER_COMP_ENABLE
+                        gc_block.modal.cutter_comp.side = (ccomp_mode_t)(int_value - 40);
+#endif
                         break;
 
                     case 43: case 49:
@@ -1626,7 +1737,8 @@ status_code_t gc_execute_block (char *block)
                             gc_block.modal.tool_offset_mode = ToolLengthOffset_EnableDynamic;
                         } else
                             RETURN(Status_GcodeUnsupportedCommand); // [Unsupported G43.x command]
-                        mantissa = 0; // Set to zero to indicate valid non-integer G command.
+                        if(int_value == 43)
+                            mantissa = 0; // Set to zero to indicate valid non-integer G command.
                         break;
 
                     case 54: case 55: case 56: case 57: case 58: case 59:
@@ -1662,9 +1774,8 @@ status_code_t gc_execute_block (char *block)
 #endif
 
                     case 65:
-#if NGC_PARAMETERS_ENABLE
                     case 66:
-#endif
+
                         // NOTE: Fanuc style, not supported by LinuxCNC
                         if(command_words.mask & m_groups.mask) {
                             gc_block.words.m = On;
@@ -1678,7 +1789,6 @@ status_code_t gc_execute_block (char *block)
                             RETURN(Status_GcodeUnsupportedCommand);
                         break;
 
-#if NGC_PARAMETERS_ENABLE
                     case 67:
                         // NOTE: Fanuc style, not supported by LinuxCNC
                         if(grbl.on_macro_execute) {
@@ -1688,7 +1798,6 @@ status_code_t gc_execute_block (char *block)
                         } else
                             RETURN(Status_GcodeUnsupportedCommand);
                         break;
-#endif
 
                     case 96: case 97:
                         if(settings.mode == Mode_Lathe) {
@@ -1721,7 +1830,7 @@ status_code_t gc_execute_block (char *block)
                     default: RETURN(Status_GcodeUnsupportedCommand); // [Unsupported G command]
                 } // end G-value switch
 
-                if (mantissa > 0)
+                if(mantissa > 0)
                     RETURN(Status_GcodeCommandValueNotInteger); // [Unsupported or invalid Gxx.x command]
 
                 // Check for more than one command per modal group violations in the current block
@@ -1763,7 +1872,7 @@ status_code_t gc_execute_block (char *block)
                                 break;
 
                             case 1: // M1 - program pause
-                                if(hal.signals_cap.stop_disable ? !hal.control.get_state().stop_disable : !sys.flags.optional_stop_disable)
+                                if(hal.signals_cap.stop_enable ? hal.control.get_state().stop_enable : sys.flags.optional_stop_enable)
                                     gc_block.modal.program_flow = ProgramFlow_OptionalStop;
                                 break;
 
@@ -1855,12 +1964,10 @@ status_code_t gc_execute_block (char *block)
                         port_command = (io_mcode_t)int_value;
                         break;
 
-#if NGC_PARAMETERS_ENABLE
                     case 70: case 71: case 72: case 73:
                         //word_bit.modal_group.G0 = On; ??
                         gc_block.state_action = (modal_state_action_t)int_value;
                         break;
-#endif
 
                     case 98:
                         if(mantissa != 0 || grbl.on_macro_execute == NULL)
@@ -1877,7 +1984,7 @@ status_code_t gc_execute_block (char *block)
                         break;
 
                     default:
-                        if(grbl.user_mcode.check && (user_mcode = grbl.user_mcode.check((user_mcode_t)(mantissa ? int_value * 100 + mantissa : int_value)))) {
+                        if(int_value > 0 && grbl.user_mcode.check && (user_mcode = grbl.user_mcode.check((user_mcode_t)(mantissa ? int_value * 100 + mantissa : int_value)))) {
                             gc_block.user_mcode = (user_mcode_t)(mantissa ? int_value * 100 + mantissa : int_value);
                             word_bit.modal_group.M10 = On;
                         } else
@@ -2101,7 +2208,7 @@ status_code_t gc_execute_block (char *block)
                         if(mantissa > 0)
                             RETURN(Status_GcodeCommandValueNotInteger);
                         word_bit.parameter.$ = On;
-                        gc_block.values.$ = (int32_t)value;
+                        gc_block.values.$ = int_value;
                         break;
 
                     default: RETURN(Status_GcodeUnsupportedCommand);
@@ -2109,12 +2216,12 @@ status_code_t gc_execute_block (char *block)
                 } // end parameter letter switch
 
                 // NOTE: Variable 'word_bit' is always assigned, if the non-command letter is valid.
-                if (gc_block.words.mask & word_bit.parameter.mask)
+                if(gc_block.words.mask & word_bit.parameter.mask)
                     RETURN(Status_GcodeWordRepeated); // [Word repeated]
 
-                // Check for invalid negative values for words H, L, N, O, and T.
+                // Check for invalid negative values for words L, N, and O - H and T are checked later.
                 // NOTE: Negative value check is done here simply for code-efficiency.
-                if ((word_bit.parameter.mask & uint_words.mask) && value < 0.0f)
+                if((word_bit.parameter.mask & uint_words.mask) && int_value < 0)
                     RETURN(Status_NegativeValue); // [Word value cannot be negative]
 
                 gc_block.words.mask |= word_bit.parameter.mask; // Flag to indicate parameter assigned.
@@ -2186,11 +2293,7 @@ status_code_t gc_execute_block (char *block)
 
     if(command_words.G16) {
 
-        if(gc_block.macro_call
-#if NGC_PARAMETERS_ENABLE
-            && gc_state.g66_args == NULL
-#endif
-        ) {
+        if(gc_block.macro_call &&( gc_block.macro_call == MacroCall_NonModal ||  gc_state.g66_args == NULL)) {
             if(!gc_block.words.p)
                 RETURN(Status_GcodeValueWordMissing); // [P word missing]
             if(gc_block.values.p > 65535.0f)
@@ -2201,8 +2304,6 @@ status_code_t gc_execute_block (char *block)
         }
 
         gc_block.words.l = gc_block.words.p = Off;
-
-#if NGC_PARAMETERS_ENABLE
 
         if(gc_block.macro_call == MacroCall_NonModal || gc_block.macro_call == MacroCall_Modal || gc_block.macro_call == MacroCall_Modal1) {
 
@@ -2241,7 +2342,6 @@ status_code_t gc_execute_block (char *block)
                     return Status_OK;
             }
         }
-#endif // NGC_PARAMETERS_ENABLE
     } else
         gc_block.words.m = Off;
 
@@ -2250,7 +2350,7 @@ status_code_t gc_execute_block (char *block)
     if (axis_words.mask && !axis_command)
         axis_command = AxisCommand_MotionMode; // Assign implicit motion-mode
 
-    if(gc_state.tool_change && axis_command == AxisCommand_MotionMode && !gc_parser_flags.jog_motion)
+    if(gc_state.flags.tool_change && axis_command == AxisCommand_MotionMode && !gc_parser_flags.jog_motion)
         RETURN(Status_GcodeToolChangePending); // [Motions (except jogging) not allowed when changing tool]
 
     // Check for valid line number N value.
@@ -2322,16 +2422,15 @@ status_code_t gc_execute_block (char *block)
             RETURN(Status_NegativeValue); // [Word value cannot be negative]
     }
 
-    // [1. Comments ]: MSG's may be supported by driver layer. Comment handling performed by protocol.
+    if(gc_block.words.s && gc_block.values.s < 0.0f)
+        RETURN(Status_NegativeValue); // [Word value cannot be negative]
+
+    // [1. Comments ]: MSG's may be supported by driver layer.
 
     // [2. Set feed rate mode ]: G93 F word missing with G1,G2/3 active, implicitly or explicitly.
     // Feed rate is not defined after switching between G93, G94 and G95.
     // NOTE: For jogging, ignore prior feed rate mode. Enforce G94 and check for required F word.
     if(!gc_parser_flags.jog_motion) {
-
-        // Switching to G94 or G95 from G93, so don't push last state feed rate.
-        if(gc_block.modal.feed_mode != gc_state.modal.feed_mode)
-            gc_state.feed_rate = 0.0f;
 
         if(gc_block.modal.feed_mode == FeedMode_InverseTime) { // = G93
 
@@ -2355,8 +2454,8 @@ status_code_t gc_execute_block (char *block)
             // out in the motion modes error-checking. However, if no F word is passed with NO motion command that requires
             // a feed rate, we simply move on and the state feed rate value gets updated to zero and remains undefined.
 
-        } else if(!gc_block.words.f)
-            gc_block.values.f = gc_state.feed_rate; // Push last state feed rate
+        } else if(!gc_block.words.f && gc_block.modal.feed_mode == gc_state.modal.feed_mode) // When not switching feed mode
+            gc_block.values.f = gc_state.feed_rate;                                          // push last state feed rate
 
     } else if(!gc_block.words.f)
         RETURN(Status_GcodeUndefinedFeedRate);
@@ -2376,6 +2475,12 @@ status_code_t gc_execute_block (char *block)
         } else {
             gc_block.words.k = Off;
             gc_block.values.k = gc_block.modal.units_imperial ? gc_block.values.ijk[K_VALUE] *= MM_PER_INCH : gc_block.values.ijk[K_VALUE];
+        }
+        if(gc_block.modal.motion == MotionMode_RigidTapping) {
+            if(!gc_block.words.i)
+                gc_block.values.ijk[I_VALUE] = 1.0f; // RPM multiplier
+            else
+                gc_block.words.i = Off;
         }
     }
 
@@ -2438,11 +2543,7 @@ status_code_t gc_execute_block (char *block)
     } else if(sspindle)
         gc_block.spindle_modal.rpm_mode = sspindle->rpm_mode;
 
-    if((spindle_event = gc_block.words.s)) {
-
-        if(gc_block.values.s < 0.0f)
-            RETURN(Status_NegativeValue); // [Word value cannot be negative]
-
+    if((gc_parser_flags.spindle_event = gc_block.words.s)) {
         if(sspindle->rpm_mode == SpindleSpeedMode_CSS) {
             // Unsure what to do about S values when in SpindleSpeedMode_CSS - ignore? For now use it to (re)calculate surface speed.
             // Reinsert commented out code above if this is removed!!
@@ -2494,11 +2595,14 @@ status_code_t gc_execute_block (char *block)
                     RETURN(Status_GcodeValueWordMissing);
                 if(gc_block.values.p < 0.0f)
                     RETURN(Status_NegativeValue);
-                if((uint32_t)gc_block.values.p >= ioports_unclaimed(Port_Digital, Port_Output))
+                if((uint32_t)gc_block.values.p >= (uint32_t)ioports_unclaimed(Port_Digital, Port_Output))
                     RETURN(Status_GcodeValueOutOfRange);
                 gc_block.output_command.is_digital = true;
                 gc_block.output_command.port = (uint8_t)gc_block.values.p;
                 gc_block.output_command.value = port_command == 62 || port_command == 64 ? 1.0f : 0.0f;
+                if((port_command == IoMCode_OutputOnSynced || port_command == IoMCode_OutputOffSynced) && !add_output_command(&gc_block.output_command))
+                    RETURN(Status_FlowControlOutOfMemory);
+
                 gc_block.words.p = Off;
                 break;
 
@@ -2518,7 +2622,7 @@ status_code_t gc_execute_block (char *block)
                 if(gc_block.words.p) {
                     if(gc_block.values.p < 0.0f)
                         RETURN(Status_NegativeValue);
-                    if((uint8_t)gc_block.values.p >= ioports_unclaimed(Port_Digital, Port_Input))
+                    if((uint32_t)gc_block.values.p >= (uint32_t)ioports_unclaimed(Port_Digital, Port_Input))
                         RETURN(Status_GcodeValueOutOfRange);
 
                     gc_block.output_command.is_digital = true;
@@ -2526,7 +2630,7 @@ status_code_t gc_execute_block (char *block)
                 }
 
                 if(gc_block.words.e) {
-                    if((uint8_t)gc_block.values.e >= ioports_unclaimed(Port_Analog, Port_Input))
+                    if((uint32_t)gc_block.values.e >= (uint32_t)ioports_unclaimed(Port_Analog, Port_Input))
                         RETURN(Status_GcodeValueOutOfRange);
                     if((wait_mode_t)gc_block.values.l != WaitMode_Immediate)
                         RETURN(Status_GcodeValueOutOfRange);
@@ -2540,23 +2644,47 @@ status_code_t gc_execute_block (char *block)
 
             case IoMCode_AnalogOutSynced:
             case IoMCode_AnalogOutImmediate:
-                if(!(gc_block.words.e || gc_block.words.q))
-                    RETURN(Status_GcodeValueWordMissing);
-                if((uint32_t)gc_block.values.e >= ioports_unclaimed(Port_Analog, Port_Output))
-                    RETURN(Status_GcodeRPMOutOfRange);
-                gc_block.output_command.is_digital = false;
-                gc_block.output_command.port = (uint8_t)gc_block.values.e;
-                gc_block.output_command.value = gc_block.values.q;
-                gc_block.words.e = gc_block.words.q = Off;
-            break;
+                {
+                    if(!(gc_block.words.e || gc_block.words.q))
+                        RETURN(Status_GcodeValueWordMissing);
+
+                    if((uint32_t)gc_block.values.e >= (uint32_t)ioports_unclaimed(Port_Analog, Port_Output))
+                        RETURN(Status_GcodeValueOutOfRange);
+
+                    xbar_t *port;
+                    if((port = ioport_get_info(Port_Analog, Port_Output, (uint8_t)gc_block.values.e))) {
+
+                        analog_range_t range = xbar_get_analog_range(port);
+
+                        if(!(port->mode.pwm || port->mode.servo_pwm) && !isintf(gc_block.values.q))
+                            RETURN(Status_GcodeCommandValueNotInteger);
+
+                        if(gc_block.values.q < range.min || (range.max > 0.0 && gc_block.values.q > range.max))
+                            RETURN(Status_GcodeValueOutOfRange);
+                    }
+
+                    gc_block.output_command.is_digital = false;
+                    gc_block.output_command.port = (uint8_t)gc_block.values.e;
+                    gc_block.output_command.value = gc_block.values.q;
+                    gc_block.words.e = gc_block.words.q = Off;
+                    if(port_command == IoMCode_AnalogOutSynced && !add_output_command(&gc_block.output_command))
+                        RETURN(Status_FlowControlOutOfMemory);
+                }
+                break;
         }
     }
 
     // bit_false(gc_block.words,bit(Word_T)); // NOTE: Single-meaning value word. Set at end of error-checking.
 
     // [6. Change tool ]:
-    if(command_words.M6 && gc_block.tool_action == ToolAction_Change && (tool_id_t)gc_block.values.t == gc_state.tool->tool_id)
-        command_words.M6 = Off; // Tool already in spindle, ignore.
+    if(command_words.M6 && gc_block.tool_action == ToolAction_Change) {
+        if((tool_id_t)gc_block.values.t == gc_state.tool->tool_id)
+            command_words.M6 = Off; // Tool already in spindle, ignore.
+#if CUTTER_COMP_ENABLE
+        else if(gc_state.modal.cutter_comp.side)
+            RETURN(Status_CutterCompConflict);
+#endif
+    }
 
     // [7. Spindle control ]:
     if(command_words.M7) {
@@ -2599,7 +2727,7 @@ status_code_t gc_execute_block (char *block)
                 if(spindle_id == - 1) {
                     gc_block.values.$ = N_SYS_SPINDLE;
                     do {
-                        bit_true(gc_block.modal.override_ctrl.spindle_rpm_disable, bit(--gc_block.values.$));
+                        bit_false(gc_block.modal.override_ctrl.spindle_rpm_disable, bit(--gc_block.values.$));
                     } while(gc_block.values.$);
                 } else
 #endif
@@ -2660,13 +2788,101 @@ status_code_t gc_execute_block (char *block)
         gc_block.words.p = Off;
     }
 
-    // [11. Set active plane ]: N/A
+    // [11. Set active plane ]:
+#if CUTTER_COMP_ENABLE
+    if(gc_block.modal.plane_select == PlaneSelect_YZ && gc_block.modal.cutter_comp.side)
+        RETURN(Status_CutterCompConflict);
+#endif
     gc_get_plane_data(&plane, gc_block.modal.plane_select);
+
+    uint_fast8_t idx = N_AXIS;
+
+    // Scale axis words if commanded
+    if(command_words.G11) {
+
+#if CUTTER_COMP_ENABLE
+        if(gc_block.modal.cutter_comp.side)
+            RETURN(Status_CutterCompConflict);
+#endif
+
+        if(gc_block.modal.scaling_active) {
+
+#if MACH3_SCALING
+            // [G51 Errors]: No axis words. TODO: add support for P (scale all with same factor)?
+            if(!axis_words.mask)
+                RETURN(Status_GcodeNoAxisWords); // [No axis words]
+
+            idx = N_AXIS;
+            do {
+                if(bit_istrue(axis_words.mask, bit(--idx))) {
+                    gc_parser_flags.scale_changed |= gc_block.values.xyz[idx] != gc_block.modal.scale_factor.ijk.values[idx];
+                    if((gc_block.modal.scale_factor.ijk.values[idx] = gc_block.values.xyz[idx]) == 0.0f)
+                        RETURN(Status_GcodeValueOutOfRange); // [zero factor - allow?]
+                    bit_false(axis_words.mask, bit(idx));
+                }
+                gc_block.modal.scaling_active |= (gc_block.modal.scale_factor.ijk.values[idx] != 1.0f);
+            } while(idx);
+
+            gc_block.words.mask &= ~axis_words_mask.mask; // Remove axis words.
+#else // Fanuc style
+            if(!(gc_block.words.p || ijk_words.mask))
+                RETURN(Status_GcodeNoAxisWords); // [No axis words]
+
+            idx = N_AXIS;
+            do {
+                if(bit_istrue(axis_words.mask, bit(--idx)))
+                    gc_block.modal.scale_factor.xyz.values[idx] = gc_block.values.xyz[idx];
+                else
+                    gc_block.modal.scale_factor.xyz.values[idx] = gc_state.position[idx];
+            } while(idx);
+
+            gc_block.words.mask &= ~axis_words_mask.mask; // Remove axis words.
+
+            idx = 3;
+            do {
+                idx--;
+                if(gc_block.words.p) {
+                    gc_parser_flags.scale_changed |= gc_block.modal.scale_factor.ijk.values[idx] != gc_block.values.p;
+                    gc_block.modal.scale_factor.ijk.values[idx] = gc_block.values.p;
+                } else if(bit_istrue(ijk_words.mask, bit(idx))) {
+                    gc_parser_flags.scale_changed |= gc_block.modal.scale_factor.ijk.values[idx] != gc_block.values.ijk[idx];
+                    gc_block.modal.scale_factor.ijk.values[idx] = gc_block.values.ijk[idx];
+                }
+                gc_block.modal.scaling_active |= (gc_block.modal.scale_factor.ijk.values[idx] != 1.0f);
+            } while(idx);
+
+            if(gc_block.words.p)
+                gc_block.words.p = Off;
+            else
+                gc_block.words.i = gc_block.words.j = gc_block.words.k = Off;
+#endif
+        } else
+            gc_parser_flags.scale_changed = set_scaling(&gc_block.modal, 1.0f);
+    }
+
+    // Scale axis words if scaling active
+    if(gc_block.modal.scaling_active) {
+        idx = N_AXIS;
+        do {
+            if(bit_istrue(axis_words.mask, bit(--idx))) {
+                if(gc_block.modal.distance_incremental)
+                     gc_block.values.xyz[idx] *= gc_block.modal.scale_factor.ijk.values[idx];
+                else
+                     gc_block.values.xyz[idx] = (gc_block.values.xyz[idx] - gc_state.modal.scale_factor.xyz.values[idx]) * gc_block.modal.scale_factor.ijk.values[idx] + gc_block.modal.scale_factor.xyz.values[idx];
+#if LATHE_UVW_OPTION
+  #if N_AXIS > 3
+                if(idx <= Z_AXIS)
+  #endif
+                gc_block.values.uvw[idx] *= gc_block.modal.scale_factor.ijk.values[idx];
+#endif
+            }
+        } while(idx);
+    }
 
     // [12. Set length units ]: N/A
     // Pre-convert XYZ coordinate values to millimeters, if applicable.
-    uint_fast8_t idx = N_AXIS;
-    if (gc_block.modal.units_imperial) do { // Axes indices are consistent, so loop may be used.
+    idx = N_AXIS;
+    if(gc_block.modal.units_imperial) do { // Axes indices are consistent, so loop may be used.
         idx--;
 #if N_AXIS > 3
         if (bit_istrue(axis_words.mask, bit(idx)) && bit_isfalse(settings.steppers.is_rotary.mask, bit(idx))) {
@@ -2684,101 +2900,85 @@ status_code_t gc_execute_block (char *block)
     } while(idx);
 
     if(gc_block.modal.diameter_mode && bit_istrue(axis_words.mask, bit(X_AXIS)))
-        gc_block.values.xyz[X_AXIS] /= 2.0f;
-
-    // Scale axis words if commanded
-    if(axis_command == AxisCommand_Scaling) {
-
-        if(gc_block.modal.scaling_active) {
-
-            bool report_scaling = false;
-
-            // TODO: precheck for 0.0f and fail if found?
-
-            gc_block.modal.scaling_active = false;
-
-#ifdef MACH3_SCALING
-            // [G51 Errors]: No axis words. TODO: add support for P (scale all with same factor)?
-            if (!axis_words.mask)
-                RETURN(Status_GcodeNoAxisWords); // [No axis words]
-
-            idx = N_AXIS;
-            do {
-                if(bit_istrue(axis_words.mask, bit(--idx))) {
-                    report_scaling |= scale_factor.ijk[idx] != gc_block.values.xyz[idx];
-                    scale_factor.ijk[idx] = gc_block.values.xyz[idx];
-                    bit_false(axis_words.mask, bit(idx));
-                    report_add_realtime(Report_Scaling);
-                }
-                gc_block.modal.scaling_active = gc_block.modal.scaling_active || (scale_factor.xyz[idx] != 1.0f);
-            } while(idx);
-
-            gc_block.words.mask &= ~axis_words_mask.mask; // Remove axis words.
-#else
-            if (!(gc_block.words.p || ijk_words.mask))
-                RETURN(Status_GcodeNoAxisWords); // [No axis words]
-
-            idx = N_AXIS;
-            do {
-                if(bit_istrue(axis_words.mask, bit(--idx)))
-                    scale_factor.xyz[idx] = gc_block.values.xyz[idx];
-                else
-                    scale_factor.xyz[idx] = gc_state.position[idx];
-            } while(idx);
-
-            gc_block.words.mask &= ~axis_words_mask.mask; // Remove axis words.
-
-            idx = 3;
-            do {
-                idx--;
-                if(gc_block.words.p) {
-                    report_scaling |= scale_factor.ijk[idx] != gc_block.values.p;
-                    scale_factor.ijk[idx] = gc_block.values.p;
-                } else if(bit_istrue(ijk_words.mask, bit(idx))) {
-                    report_scaling |= scale_factor.ijk[idx] != gc_block.values.ijk[idx];
-                    scale_factor.ijk[idx] = gc_block.values.ijk[idx];
-                }
-                gc_block.modal.scaling_active = gc_block.modal.scaling_active || (scale_factor.ijk[idx] != 1.0f);
-            } while(idx);
-
-            if(gc_block.words.p)
-                gc_block.words.p = Off;
-            else
-                gc_block.words.i = gc_block.words.j = gc_block.words.k = Off;
-#endif
-            report_scaling |= gc_state.modal.scaling_active != gc_block.modal.scaling_active;
-            gc_state.modal.scaling_active = gc_block.modal.scaling_active;
-
-            if(report_scaling)
-                report_add_realtime(Report_Scaling);
-
-        } else
-            set_scaling(1.0f);
-    }
-
-    // Scale axis words if scaling active
-    if(gc_state.modal.scaling_active) {
-        idx = N_AXIS;
-        do {
-            if(bit_istrue(axis_words.mask, bit(--idx))) {
-                if(gc_block.modal.distance_incremental)
-                     gc_block.values.xyz[idx] *= scale_factor.ijk[idx];
-                else
-                     gc_block.values.xyz[idx] = (gc_block.values.xyz[idx] - scale_factor.xyz[idx]) * scale_factor.ijk[idx] + scale_factor.xyz[idx];
-#if LATHE_UVW_OPTION
-  #if N_AXIS > 3
-                if(idx <= Z_AXIS)
-  #endif
-                gc_block.values.uvw[idx] *= scale_factor.ijk[idx];
-#endif
-            }
-        } while(idx);
-    }
+        gc_block.values.xyz[X_AXIS] *= 0.5f;
 
     // [13. Cutter radius compensation ]: G41/42 NOT SUPPORTED. Error, if enabled while G53 is active.
     // [G40 Errors]: G2/3 arc is programmed after a G40. The linear move after disabling is less than tool diameter.
     //   NOTE: Since cutter radius compensation is never enabled, these G40 errors don't apply. grblHAL supports G40
     //   only for the purpose to not error when G40 is sent with a g-code program header to setup the default modes.
+
+#if CUTTER_COMP_ENABLE
+
+    // [13. Cutter radius compensation ]: G41/42 SUPPORTED XY ONLY.
+
+    // A standalone G40 is modal-only. Drain queued compensation only when the block also carries motion.
+
+    if(command_words.G7) {
+
+        if(gc_block.modal.cutter_comp.side && gc_state.modal.cutter_comp.side)
+            RETURN(Status_GcodeCutterCompActive);
+
+        if(gc_block.modal.canned_cycle_active)
+            RETURN(Status_CutterCompConflict);
+
+        if(gc_block.modal.cutter_comp.side) {
+
+            if(gc_block.modal.plane_select == PlaneSelect_YZ)
+                RETURN(Status_GcodeIllegalPlane);
+
+            if(gc_block.modal.cutter_comp.dynamic) {
+
+                if(!gc_block.words.d)
+                    RETURN(Status_GcodeValueWordMissing);
+#if LATHE_UVW_OPTION
+                if(gc_block.words.l) {
+
+                    if(gc_block.modal.plane_select != PlaneSelect_ZX)
+                        RETURN(Status_GcodeIllegalPlane);
+
+                    if(!isintf(gc_block.values.l) || gc_block.values.l < 0.0f || gc_block.values.l > 9.0f)
+                        RETURN(Status_GcodeValueOutOfRange); // [Illegal orientation]
+
+                    gc_block.modal.cutter_comp.orientation = (tool_orientation_t)gc_block.values.l;
+                    gc_block.words.l = Off;
+                }
+#endif
+                gc_block.modal.cutter_comp.radius = gc_block.values.d * 0.5f;
+                if(gc_block.modal.units_imperial)
+                    gc_block.modal.cutter_comp.radius *= MM_PER_INCH;
+
+            } else {
+
+                tool_data_t *tool_data = NULL;
+
+                if(gc_block.words.d) {
+
+                    if(!isintf(gc_block.values.d))
+                        RETURN(Status_GcodeCommandValueNotInteger);
+
+                    if(gc_block.values.d == 0.0f || (tool_id_t)gc_block.values.d == gc_state.tool->tool_id)
+                        tool_data = gc_state.tool;
+                    else if(grbl.tool_table.n_tools) {
+                        if((tool_data = grbl.tool_table.get_tool((tool_id_t)gc_block.values.d)->data) == NULL)
+                            RETURN(Status_GcodeIllegalToolTableEntry);
+                    }
+                } else
+                    tool_data = gc_state.tool;
+
+                gc_block.modal.cutter_comp.radius = tool_data && tool_data->tool_id ? tool_data->radius : 0.0f;
+#if LATHE_UVW_OPTION
+                gc_block.modal.cutter_comp.orientation = tool_data && tool_data->tool_id ? tool_data->orientation : ToolPos_Undefined;
+#endif
+            }
+
+            gc_block.words.d = Off;
+        }
+
+        if((gc_state.flags.ccomp_off = gc_state.modal.cutter_comp.side && !gc_block.modal.cutter_comp.side))
+            gc_block.modal.cutter_comp.dynamic = false;
+    }
+
+#endif
 
     // [14. Tool length compensation ]: G43.1 and G49 are always supported, G43 and G43.2 if grbl.tool_table.n_tools > 0
     // [G43.1 Errors]: Motion command in same line.
@@ -2840,6 +3040,10 @@ status_code_t gc_execute_block (char *block)
     // delayed until no cycle is active.
 
     if((command_words.G12 &= gc_block.modal.g5x_offset.id != gc_state.modal.g5x_offset.id)) { // Check if called in block
+#if CUTTER_COMP_ENABLE
+        if(gc_block.modal.cutter_comp.side)
+            RETURN(Status_CutterCompConflict);
+#endif
         if(!settings_read_coord_data(gc_block.modal.g5x_offset.id, &gc_block.modal.g5x_offset.data))
             RETURN(Status_SettingReadFail);
     }
@@ -2862,12 +3066,14 @@ status_code_t gc_execute_block (char *block)
 
     // [18. Set retract mode ]: N/A.
 
+    tool_data_t tool;
+
     // [19. Remaining non-modal actions ]: Check go to predefined position, set G10, or set axis offsets.
     // NOTE: We need to separate the non-modal commands that are axis word-using (G10/G28/G30/G92), as these
     // commands all treat axis words differently. G10 as absolute offsets or computes current position as
     // the axis value, G92 similarly to G10 L20, and G28/30 as an intermediate target position that observes
     // all the current coordinate system and G92 offsets.
-    switch (gc_block.non_modal_command) {
+    switch(gc_block.non_modal_command) {
 
         case NonModal_Settings:;
 
@@ -2890,6 +3096,10 @@ status_code_t gc_execute_block (char *block)
                 if(gc_block.values.p < 0.0f)
                     RETURN(Status_NegativeValue);
 
+#if CUTTER_COMP_ENABLE
+                if(!(gc_block.values.l == 2 || gc_block.values.l == 20) && gc_block.modal.cutter_comp.side)
+                    RETURN(Status_CutterCompConflict);
+#endif
                 p_value = (uint8_t)truncf(gc_block.values.p); // Convert p value to int.
             }
 
@@ -2900,11 +3110,7 @@ status_code_t gc_execute_block (char *block)
                         RETURN(Status_GcodeUnsupportedCommand); // [G10 L0 not supported]
                     if(gc_state.tool->tool_id != 0)
                         RETURN(Status_ToolInSPindle); // [G1 L0 can only be used when no tool is loaded]
-                    if((status_code_t)(int_value = grbl.tool_table.reload()) == Status_OK) {
-                        tool_data_t *tool_data;
-                        if((tool_data = grbl.tool_table.get_tool((tool_id_t)gc_state.tool->tool_id)->data))
-                            memcpy(&gc_state.modal.tool_length_offset, tool_data->offset.values, sizeof(gc_state.modal.tool_length_offset));
-                    } else
+                    if((status_code_t)(int_value = grbl.tool_table.reload()) != Status_OK)
                         RETURN((status_code_t)int_value);
                     break;
 
@@ -2970,38 +3176,52 @@ status_code_t gc_execute_block (char *block)
                         if((tool_data = grbl.tool_table.get_tool((tool_id_t)p_value)->data) == NULL)
                             RETURN(Status_GcodeIllegalToolTableEntry); // [Greater than max allowed tool number or not in tool table]
 
+                        memcpy(&tool, tool_data, sizeof(tool_data_t));
+
+#if LATHE_UVW_OPTION
+                        if(gc_block.words.q) {
+                            if(!isintf(gc_block.values.q) || gc_block.values.q < 0.0f || gc_block.values.q > 9.0f)
+                                RETURN(Status_GcodeValueOutOfRange); // [Illegal orientation]
+                            tool.orientation = (tool_orientation_t)gc_block.values.q;
+                            gc_block.words.q = Off;
+                        }
+                        if(gc_block.words.i) {
+                            tool.front_angle = gc_block.values.ijk[I_VALUE];
+                            gc_block.words.i = Off;
+                        }
+                        if(gc_block.words.j) {
+                            tool.back_angle = gc_block.values.ijk[J_VALUE];
+                            gc_block.words.j = Off;
+                        }
+#endif
                         if(gc_block.words.r) {
-                            tool_data->radius = gc_block.values.r;
+                            tool.radius = gc_block.modal.units_imperial ? gc_block.values.r * MM_PER_INCH : gc_block.values.r;
                             gc_block.words.r = Off;
                         }
-
 #if COMPATIBILITY_LEVEL <= 1
                         coord_system_data_t g59_3_offset;
                         if(gc_block.values.l == 11 && !settings_read_coord_data(CoordinateSystem_G59_3, &g59_3_offset))
                             RETURN(Status_SettingReadFail);
 #endif
-
                         idx = N_AXIS;
                         do {
                             if(bit_istrue(axis_words.mask, bit(--idx))) {
                                 if(gc_block.values.l == 1)
-                                    tool_data->offset.values[idx] = gc_block.values.xyz[idx];
+                                    tool.offset.values[idx] = gc_block.values.xyz[idx];
                                 else if(gc_block.values.l == 10)
-                                    tool_data->offset.values[idx] = gc_state.position[idx] - gc_state.modal.g5x_offset.data.coord.values[idx] - gc_state.g92_offset.coord.values[idx] - gc_block.values.xyz[idx];
+                                    tool.offset.values[idx] = gc_state.position[idx] - gc_state.modal.g5x_offset.data.coord.values[idx] - gc_state.g92_offset.coord.values[idx] - gc_block.values.xyz[idx];
 #if COMPATIBILITY_LEVEL <= 1
                                 else if(gc_block.values.l == 11)
-                                    tool_data->offset.values[idx] = g59_3_offset.coord.values[idx] - gc_block.values.xyz[idx];
+                                    tool.offset.values[idx] = g59_3_offset.coord.values[idx] - gc_block.values.xyz[idx];
 #endif
     //                            if(gc_block.values.l != 1)
     //                                tool_table[p_value].offset[idx] -= gc_state.modal.tool_length_offset[idx];
                             } else if(gc_block.values.l == 10 || gc_block.values.l == 11)
-                                tool_data->offset.values[idx] = gc_state.modal.tool_length_offset[idx];
+                                tool.offset.values[idx] = gc_state.modal.tool_length_offset[idx];
 
                             // else, keep current stored value.
                         } while(idx);
 
-                        if(gc_block.values.l == 1)
-                            grbl.tool_table.set_tool(tool_data);
                     } else
                         RETURN(Status_GcodeUnsupportedCommand);
                     break;
@@ -3038,7 +3258,7 @@ status_code_t gc_execute_block (char *block)
             if(gc_block.words.p && (gc_block.values.p < 1.0f || gc_block.values.p > 5.0f))
                 RETURN(Status_GcodeValueOutOfRange);
 
-            gc_state.modal.acceleration_factor = gc_get_accel_factor(gc_block.words.p ? (uint8_t)gc_block.values.p - 1 : 0);
+            gc_block.modal.acceleration_factor = gc_get_accel_factor(gc_block.words.p ? (uint8_t)gc_block.values.p - 1 : 0);
             gc_block.words.p = Off;
             break;
 #endif
@@ -3054,7 +3274,13 @@ status_code_t gc_execute_block (char *block)
                 axes_signals_t r_axes = {0}, r_around;
                 uint_fast8_t idx_0 = 0, idx_1 = 0;
 
-                if(!(gc_parser_flags.jog_motion || gc_block.non_modal_command == NonModal_AbsoluteOverride) && (r_axes.mask = (gc_block.modal.g5x_offset.data.rotation == 0.0f ? 0 : (axis_words.mask & (r_around.mask = rotate_axes[gc_block.modal.plane_select].mask))))) {
+                if(!(gc_parser_flags.jog_motion || gc_block.non_modal_command == NonModal_AbsoluteOverride) &&
+                      (r_axes.mask = (gc_block.modal.g5x_offset.data.rotation == 0.0f
+                        ? 0
+                        : (axis_words.mask & (r_around.mask = rotate_axes[gc_block.modal.plane_select].mask))))) {
+
+                    if(gc_block.modal.distance_incremental)
+                        axis_words.mask |= (r_axes.mask = r_around.mask);
 
                     if(gc_block.modal.distance_incremental) {
 
@@ -3144,7 +3370,10 @@ status_code_t gc_execute_block (char *block)
                 case NonModal_GoHome_1: // G30
                     // [G28/30 Errors]: Cutter compensation is enabled.
                     // Retrieve G28/30 go-home position data (in machine coordinates) from non-volatile storage
-
+#if CUTTER_COMP_ENABLE
+                    if(gc_block.modal.cutter_comp.side)
+                        RETURN(Status_CutterCompConflict);
+#endif
                     if(!settings_read_coord_data(gc_block.non_modal_command == NonModal_GoHome_0 ? CoordinateSystem_G28 : CoordinateSystem_G30, &coord_system.data))
                         RETURN(Status_SettingReadFail);
 
@@ -3172,6 +3401,10 @@ status_code_t gc_execute_block (char *block)
                 case NonModal_AbsoluteOverride:
                     // [G53 Errors]: G0 and G1 are not active. Cutter compensation is enabled.
                     // NOTE: All explicit axis word commands are in this modal group. So no implicit check necessary.
+#if CUTTER_COMP_ENABLE
+                    if(gc_block.modal.cutter_comp.side)
+                        RETURN(Status_CutterCompConflict);
+#endif
                     if (!(gc_block.modal.motion == MotionMode_Seek || gc_block.modal.motion == MotionMode_Linear))
                         RETURN(Status_GcodeG53InvalidMotionMode); // [G53 G0/1 not active]
                     break;
@@ -3207,7 +3440,19 @@ status_code_t gc_execute_block (char *block)
         // All remaining motion modes (all but G0 and G80), require a valid feed rate value. In units per mm mode,
         // the value must be positive. In inverse time mode, a positive value must be passed with each block.
         } else {
+#if CUTTER_COMP_ENABLE
+            if(gc_state.flags.ccomp_off) {
 
+                if(!(gc_block.modal.motion == MotionMode_Linear || gc_block.modal.motion == MotionMode_Seek))
+                    RETURN(Status_CutterCompConflict);
+
+                point_2d_t move = { .x = gc_block.values.xyz[plane.axis_0] - gc_state.position[plane.axis_0], .y = gc_block.values.xyz[plane.axis_1] - gc_state.position[plane.axis_1] };
+                if(hypot_f(move.x, move.y) < gc_state.modal.cutter_comp.radius * 2.0f)
+                    RETURN(Status_CutterCompConflict);
+
+                gc_state.flags.ccomp_off = false;
+            }
+#endif
             if(!gc_block.modal.canned_cycle_active)
                 gc_block.modal.retract_mode = CCRetractMode_Previous;
 
@@ -3216,7 +3461,7 @@ status_code_t gc_execute_block (char *block)
                  RETURN(Status_GcodeSpindleNotRunning);
 
             // Check if feed rate is defined for the motion modes that require it.
-            if(gc_block.modal.motion == MotionMode_SpindleSynchronized) {
+            if(gc_block.modal.motion == MotionMode_SpindleSynchronized || gc_block.modal.motion == MotionMode_RigidTapping) {
 
                 if(!sspindle->hal->get_data)
                     RETURN(Status_GcodeUnsupportedCommand); // [G33, G33.1]
@@ -3271,15 +3516,16 @@ status_code_t gc_execute_block (char *block)
                 thread.depth = gc_block.values.ijk[K_VALUE];
 
                 if(gc_block.modal.units_imperial) {
+                    thread.pitch *= MM_PER_INCH;
                     thread.peak *= MM_PER_INCH;
                     thread.initial_depth *= MM_PER_INCH;
                     thread.depth *= MM_PER_INCH;
                 }
 
                 if(gc_block.modal.diameter_mode) {
-                    thread.peak /= 2.0f;
-                    thread.initial_depth /= 2.0f;
-                    thread.depth /= 2.0f;
+                    thread.peak *= 0.5f;
+                    thread.initial_depth *= 0.5f;
+                    thread.depth *= 0.5f;
                 }
 
                 //scaling?
@@ -3297,7 +3543,7 @@ status_code_t gc_execute_block (char *block)
                     thread.end_taper_type = (gc_taper_type)gc_block.values.l;
 
                 if(gc_block.words.e)
-                    thread.end_taper_length = gc_block.values.e;
+                    thread.end_taper_length = gc_block.values.e * (gc_block.modal.units_imperial ? MM_PER_INCH : 1.0f);
 
                 if(thread.end_taper_length <= 0.0f || thread.end_taper_type == Taper_None) {
                     thread.end_taper_length = 0.0f;
@@ -3305,7 +3551,7 @@ status_code_t gc_execute_block (char *block)
                     // TODO: fail?
                 }
 
-                if(thread.end_taper_type != Taper_None && thread.end_taper_length > fabsf(thread.z_final - gc_state.position[Z_AXIS]) / 2.0f)
+                if(thread.end_taper_type != Taper_None && thread.end_taper_length > fabsf(thread.z_final - gc_state.position[Z_AXIS]) * 0.5f)
                     RETURN(Status_GcodeValueOutOfRange);
 
                 if(gc_block.words.r)
@@ -3317,7 +3563,7 @@ status_code_t gc_execute_block (char *block)
                 // Ensure spindle speed is at 100% - any override will be disabled on execute.
                 gc_parser_flags.spindle_force_sync = On;
 
-                gc_block.words.e = gc_block.words.h = gc_block.words.i = gc_block.words.j = gc_block.words.k = gc_block.words.l = gc_block.words.p = gc_block.words.q = gc_block.words.r = Off;
+                gc_block.words.mask &= ~g76_words.mask;
 
             } else if(gc_block.values.f == 0.0f)
                 RETURN(Status_GcodeUndefinedFeedRate); // [Feed rate undefined]
@@ -3325,7 +3571,10 @@ status_code_t gc_execute_block (char *block)
             if(gc_block.modal.canned_cycle_active) {
 
                 if(gc_parser_flags.canned_cycle_change) {
-
+#if CUTTER_COMP_ENABLE
+                    if(gc_block.modal.cutter_comp.side)
+                        RETURN(Status_CutterCompConflict);
+#endif
                     if(gc_state.modal.feed_mode == FeedMode_InverseTime)
                         RETURN(Status_InvalidStatement);
 
@@ -3413,7 +3662,6 @@ status_code_t gc_execute_block (char *block)
                             gc_block.words.q = Off; // Remove single-meaning value word.
                         } else if(gc_parser_flags.canned_cycle_change)
                             RETURN(Status_GcodeValueWordMissing);
-                        gc_state.canned.dwell = 0.25f;
                         break;
 
                     default:
@@ -3466,24 +3714,29 @@ status_code_t gc_execute_block (char *block)
                     x = gc_block.values.xyz[plane.axis_0] - gc_state.position[plane.axis_0]; // Delta x between current position and target
                     y = gc_block.values.xyz[plane.axis_1] - gc_state.position[plane.axis_1]; // Delta y between current position and target
 
-                    if(gc_state.modal.scaling_active && scale_factor.ijk[plane.axis_0] * scale_factor.ijk[plane.axis_1] < 0.0f)
-                        gc_parser_flags.arc_is_clockwise = !gc_parser_flags.arc_is_clockwise;
+                    if(gc_block.modal.scaling_active) {
+                        if(fabsf(gc_block.modal.scale_factor.ijk.values[plane.axis_0]) != fabsf(gc_block.modal.scale_factor.ijk.values[plane.axis_1]))
+                            RETURN(Status_GcodeInvalidTarget); // [Invalid target, scaling cannot be used to create elliptical arcs]
+                        if(gc_block.modal.scale_factor.ijk.values[plane.axis_0] * gc_block.modal.scale_factor.ijk.values[plane.axis_1] < 0.0f)
+                            gc_parser_flags.arc_is_clockwise = !gc_parser_flags.arc_is_clockwise;
+                    }
 
                     if(gc_block.words.r) { // Arc Radius Mode
 
                         gc_block.words.r = Off;
 
-                        if (isequal_position_vector(gc_state.position, gc_block.values.xyz))
+                        if(isequal_position_vector(gc_state.position, gc_block.values.xyz))
                             RETURN(Status_GcodeInvalidTarget); // [Invalid target]
 
                         // Convert radius value to proper units.
-                        if (gc_block.modal.units_imperial)
+                        if(gc_block.modal.units_imperial)
                             gc_block.values.r *= MM_PER_INCH;
 
-                        if(gc_state.modal.scaling_active)
-                            gc_block.values.r *= (scale_factor.ijk[plane.axis_0] > scale_factor.ijk[plane.axis_1]
-                                                   ? scale_factor.ijk[plane.axis_0]
-                                                   : scale_factor.ijk[plane.axis_1]);
+                        // Scale radius value if called for.
+                        if(gc_block.modal.scaling_active)
+                            gc_block.values.r *= (gc_block.modal.scale_factor.ijk.values[plane.axis_0] < 0.0f
+                                                   ? -gc_block.modal.scale_factor.ijk.values[plane.axis_0]
+                                                   : gc_block.modal.scale_factor.ijk.values[plane.axis_0]);
 
                         /*  We need to calculate the center of the circle that has the designated radius and passes
                              through both the current position and the target position. This method calculates the following
@@ -3537,14 +3790,17 @@ status_code_t gc_execute_block (char *block)
                         // than d. If so, the sqrt of a negative number is complex and error out.
                         float h_x2_div_d = 4.0f * gc_block.values.r * gc_block.values.r - x * x - y * y;
 
-                        if (h_x2_div_d < 0.0f)
-                            RETURN(Status_GcodeArcRadiusError); // [Arc radius error] TODO: this will fail due to limited float precision...
-
+                        if(h_x2_div_d < 0.0f) {
+                            if(h_x2_div_d < -TOLERANCE_EQUAL) {
+                                RETURN(Status_GcodeArcRadiusError); // [Arc radius error]
+                            } else
+                                h_x2_div_d = 0.0f;
+                        }
                         // Finish computing h_x2_div_d.
                         h_x2_div_d = -sqrtf(h_x2_div_d) / hypot_f(x, y); // == -(h * 2 / d)
 
                         // Invert the sign of h_x2_div_d if the circle is counter clockwise (see sketch below)
-                        if (gc_block.modal.motion == MotionMode_CcwArc)
+                        if(!gc_parser_flags.arc_is_clockwise)
                             h_x2_div_d = -h_x2_div_d;
 
                         /* The counter clockwise circle lies to the left of the target direction. When offset is positive,
@@ -3592,11 +3848,11 @@ status_code_t gc_execute_block (char *block)
                         }
 
                         // Scale values if scaling active - NOTE: only incremental mode is supported
-                        if(gc_state.modal.scaling_active) {
+                        if(gc_block.modal.scaling_active) {
                             idx = 3;
                             do {
-                                if (ijk_words.mask & bit(--idx))
-                                    gc_block.values.ijk[idx] *= scale_factor.ijk[idx];
+                                if(ijk_words.mask & bit(--idx))
+                                    gc_block.values.ijk[idx] *= gc_block.modal.scale_factor.ijk.values[idx];
                             } while(idx);
                         }
 
@@ -3653,9 +3909,9 @@ status_code_t gc_execute_block (char *block)
                             gc_block.values.ijk[J_VALUE] *= MM_PER_INCH;
                         }
                         // Scale values if scaling active
-                        if(gc_state.modal.scaling_active) {
-                            gc_block.values.ijk[I_VALUE] *= scale_factor.ijk[X_AXIS];
-                            gc_block.values.ijk[J_VALUE] *= scale_factor.ijk[Y_AXIS];
+                        if(gc_block.modal.scaling_active) {
+                            gc_block.values.ijk[I_VALUE] *= gc_block.modal.scale_factor.ijk.values[X_AXIS];
+                            gc_block.values.ijk[J_VALUE] *= gc_block.modal.scale_factor.ijk.values[Y_AXIS];
                         }
                     }
                     // Convert P and Q values to proper units.
@@ -3664,9 +3920,9 @@ status_code_t gc_execute_block (char *block)
                         gc_block.values.q *= MM_PER_INCH;
                     }
                     // Scale values if scaling active
-                    if(gc_state.modal.scaling_active) {
-                        gc_block.values.p *= scale_factor.ijk[X_AXIS];
-                        gc_block.values.q *= scale_factor.ijk[Y_AXIS];
+                    if(gc_block.modal.scaling_active) {
+                        gc_block.values.p *= gc_block.modal.scale_factor.ijk.values[X_AXIS];
+                        gc_block.values.q *= gc_block.modal.scale_factor.ijk.values[Y_AXIS];
                     }
                     gc_state.modal.spline_pq[X_AXIS] = gc_block.values.p;
                     gc_state.modal.spline_pq[Y_AXIS] = gc_block.values.q;
@@ -3688,7 +3944,7 @@ status_code_t gc_execute_block (char *block)
                     if((gc_block.words.mask & ij_words.mask) != ij_words.mask)
                         RETURN(Status_GcodeValueWordMissing); // [I or J are unspecified]
 
-                    if(gc_block.values.ijk[I_VALUE] == 0.0f && gc_block.values.ijk[I_VALUE] == 0.0f)
+                    if(gc_block.values.ijk[I_VALUE] == 0.0f && gc_block.values.ijk[J_VALUE] == 0.0f)
                         RETURN(Status_GcodeValueOutOfRange); // [I or J are zero]
 
                     // Convert I and J values to proper units.
@@ -3697,9 +3953,9 @@ status_code_t gc_execute_block (char *block)
                         gc_block.values.ijk[J_VALUE] *= MM_PER_INCH;
                     }
                     // Scale values if scaling active
-                    if(gc_state.modal.scaling_active) {
-                        gc_block.values.ijk[I_VALUE] *= scale_factor.ijk[X_AXIS];
-                        gc_block.values.ijk[J_VALUE] *= scale_factor.ijk[Y_AXIS];
+                    if(gc_block.modal.scaling_active) {
+                        gc_block.values.ijk[I_VALUE] *= gc_block.modal.scale_factor.ijk.values[X_AXIS];
+                        gc_block.values.ijk[J_VALUE] *= gc_block.modal.scale_factor.ijk.values[Y_AXIS];
                     }
                     gc_block.words.i = gc_block.words.j = Off;
                     break;
@@ -3716,6 +3972,10 @@ status_code_t gc_execute_block (char *block)
                     //   is undefined. Probe is triggered. NOTE: Probe check moved to probe cycle. Instead of returning
                     //   an error, it issues an alarm to prevent further motion to the probe. It's also done there to
                     //   allow the planner buffer to empty and move off the probe trigger before another probing cycle.
+#if CUTTER_COMP_ENABLE
+                    if(gc_block.modal.cutter_comp.side)
+                        RETURN(Status_CutterCompConflict);
+#endif
                     if(!axis_words.mask)
                         RETURN(Status_GcodeNoAxisWords); // [No axis words]
 
@@ -3743,6 +4003,41 @@ status_code_t gc_execute_block (char *block)
                     }
                     break;
 
+#if LATHE_UVW_OPTION && NGC_EXPRESSIONS_ENABLE
+
+                case MotionMode_LatheFinishing:
+                    if(gc_state.modal.plane_select != PlaneSelect_ZX)
+                        RETURN(Status_GcodeIllegalPlane);
+                    if(!gc_block.words.q)
+                        RETURN(Status_GcodeValueWordMissing); // [No subroutine]
+                    if(!gc_block.words.d)
+                        gc_block.values.d = 0.0f;
+                    if(!gc_block.words.e)
+                        gc_block.values.e = 0.0f;
+                    if(!gc_block.words.p)
+                        gc_block.values.p = 1.0f;
+                    gc_block.words.d = gc_block.words.e = gc_block.words.p = gc_block.words.q = Off;
+                    break;
+
+                case MotionMode_LatheRoughingZ:
+                case MotionMode_LatheRoughingZ1:
+                case MotionMode_LatheRoughingZ2:
+                case MotionMode_LatheRoughingX:
+                case MotionMode_LatheRoughingX1:
+                case MotionMode_LatheRoughingX2:
+                    if(gc_block.modal.plane_select != PlaneSelect_ZX)
+                        RETURN(Status_GcodeIllegalPlane);
+                    if(!gc_block.words.q)
+                        RETURN(Status_GcodeValueWordMissing); // [No subroutine]
+                    if(!gc_block.words.d)
+                        gc_block.values.d = 0.0f;
+                    if(!gc_block.words.i)
+                        gc_block.values.ijk[0] = 1.0f;
+                    if(!gc_block.words.r)
+                        gc_block.values.r = 0.5f;
+                     gc_block.words.d = gc_block.words.i = gc_block.words.q = gc_block.words.r = Off;
+                    break;
+#endif
                 default:
                     break;
 
@@ -3754,15 +4049,29 @@ status_code_t gc_execute_block (char *block)
 
     // [0. Non-specific error-checks]: Complete unused value words check, i.e. IJK used when in arc
     // radius mode, or axis words that aren't used in the block.
-    if (gc_parser_flags.jog_motion) // Jogging only uses the F feed rate and XYZ value words. N is valid, but S and T are invalid.
+    if(gc_parser_flags.jog_motion) // Jogging only uses the F feed rate and XYZ value words. N is valid, but S and T are invalid.
         gc_block.words.n = gc_block.words.f = Off;
     else
         gc_block.words.n = gc_block.words.f = gc_block.words.s = gc_block.words.t = Off;
 
-    if (axis_command)
+#if CUTTER_COMP_ENABLE || (LATHE_UVW_OPTION && NGC_EXPRESSIONS_ENABLE)
+    if(grbl.on_pre_gcode_execute) {
+        status_code_t status;
+        if(gc_state.message) {
+            free(gc_state.message);
+            gc_state.message = NULL;
+        }
+        if(!gc_parser_flags.jog_motion)
+            command_words.G1 |= gc_block.modal.motion != MotionMode_None && axis_command == AxisCommand_MotionMode; // TODO: always set?
+        if((status = grbl.on_pre_gcode_execute(&command_words, &gc_state, &gc_block, sspindle)) != Status_Unhandled)
+            return status;
+    }
+#endif
+
+    if(axis_command)
         gc_block.words.mask &= ~axis_words_mask.mask; // Remove axis words.
 
-    if (gc_block.words.mask)
+    if(gc_block.words.mask)
         RETURN(Status_GcodeUnusedWords); // [Unused words]
 
     /* -------------------------------------------------------------------------------------
@@ -3776,9 +4085,6 @@ status_code_t gc_execute_block (char *block)
     plan_data.offset_id = gc_state.offset_id;
     plan_data.overrides = gc_state.modal.override_ctrl;
     plan_data.condition.target_validated = plan_data.condition.target_valid = sys.soft_limits.mask == 0;
-#if ENABLE_ACCELERATION_PROFILES
-    plan_data.acceleration_factor = gc_state.modal.acceleration_factor;
-#endif
 
     // Intercept jog commands and complete error checking for valid jog commands and execute.
     // NOTE: G-code parser state is not updated, except the position to ensure sequential jog
@@ -3803,15 +4109,38 @@ status_code_t gc_execute_block (char *block)
         // Initialize planner data to current spindle and coolant modal state.
         memcpy(&plan_data.spindle, spindle, sizeof(spindle_t));
         plan_data.condition.coolant = gc_state.modal.coolant;
-        plan_data.condition.is_rpm_rate_adjusted = gc_state.is_rpm_rate_adjusted || (spindle->state.ccw && spindle->hal->cap.laser);
+        plan_data.condition.is_rpm_rate_adjusted = spindle->state.ccw && spindle->hal->cap.laser;
+#if ENABLE_ACCELERATION_PROFILES
+        plan_data.acceleration_factor = gc_block.modal.acceleration_factor;
+#endif
 
         if((status_code_t)(int_value = (uint_fast16_t)mc_jog_execute(&plan_data, &gc_block, gc_state.position)) == Status_OK)
             memcpy(gc_state.position, gc_block.values.xyz, sizeof(gc_state.position));
 
-        RETURN((status_code_t)int_value);
+        RETURN((status_code_t)int_value == Status_Unhandled ? Status_OK : (status_code_t)int_value);
     }
 
-    bool check_mode = state_get() == STATE_CHECK_MODE;
+//    bool gc_parser_flags.check_mode = state_get() == STATE_CHECK_MODE;
+
+    // Handle tool data changes early (not explicitly stated in order of execution spec but implicitly so)
+    if(gc_block.non_modal_command == NonModal_Settings) switch (gc_block.values.l) {
+
+        case 0:
+            {
+                tool_data_t *tool_data;
+                if((tool_data = grbl.tool_table.get_tool((tool_id_t)gc_state.tool->tool_id)->data))
+                    memcpy(&gc_state.modal.tool_length_offset, tool_data->offset.values, sizeof(gc_state.modal.tool_length_offset));
+            }
+            break;
+
+        case 1:
+        case 10:
+#if COMPATIBILITY_LEVEL <= 1
+        case 11:
+#endif
+            grbl.tool_table.set_tool(&tool, gc_block.values.l == 1);
+            break;
+    }
 
     if(command_words.G16) switch(gc_block.macro_call) {
 
@@ -3819,7 +4148,6 @@ status_code_t gc_execute_block (char *block)
             RETURN(macro_call((macro_id_t)gc_block.values.p, (line_number_t)gc_block.values.n, gc_block.g65_words, gc_block.values.l));
             break;
 
-#if NGC_PARAMETERS_ENABLE
         case MacroCall_End:
             if(gc_state.g66_args) {
                 g66_arguments_t *args = gc_state.g66_args->prev;
@@ -3827,34 +4155,34 @@ status_code_t gc_execute_block (char *block)
                 gc_state.g66_args = args;
             }
             break;
-#endif
 
         default:
             break;
     }
 
-    // If in laser mode, setup laser power based on current and past parser conditions.
-    if(sspindle && sspindle->hal->cap.laser) {
+    if(settings.mode == Mode_Laser) {
 
-        if(!motion_is_lasercut(gc_block.modal.motion))
-            gc_parser_flags.laser_disable = On;
+        // If in laser mode, setup laser power based on current and past parser conditions.
+        if((laser = spindle_is_laser(sspindle))) {
 
-        // Any motion mode with axis words is allowed to be passed from a spindle speed update.
-        // NOTE: G1 and G0 without axis words sets axis_command to none. G28/30 are intentionally omitted.
-        // TODO: Check sync conditions for M3 enabled motions that don't enter the planner. (zero length).
-        if(axis_words.mask && (axis_command == AxisCommand_MotionMode))
-            gc_parser_flags.laser_is_motion = On;
-        else if(sspindle->state.on && !sspindle->state.ccw) {
-            // M3 constant power laser requires planner syncs to update the laser when changing between
-            // a G1/2/3 motion mode state and vice versa when there is no motion in the line.
-            if(motion_is_lasercut(gc_state.modal.motion)) {
-                if(gc_parser_flags.laser_disable)
-                    gc_parser_flags.spindle_force_sync = On; // Change from G1/2/3 motion mode.
-            } else if(!gc_parser_flags.laser_disable) // When changing to a G1 motion mode without axis words from a non-G1/2/3 motion mode.
-                gc_parser_flags.spindle_force_sync = On;
+            if(!motion_is_lasercut(gc_block.modal.motion))
+                gc_parser_flags.laser_disable = On;
+
+            // Any motion mode with axis words is allowed to be passed from a spindle speed update.
+            // NOTE: G1 and G0 without axis words sets axis_command to none. G28/30 are intentionally omitted.
+            // TODO: Check sync conditions for M3 enabled motions that don't enter the planner. (zero length).
+            if(axis_words.mask && (axis_command == AxisCommand_MotionMode))
+                gc_parser_flags.laser_is_motion = On;
+            else if(laser->state.on && !laser->state.ccw) {
+                // M3 constant power laser requires planner syncs to update the laser when changing between
+                // a G1/2/3 motion mode state and vice versa when there is no motion in the line.
+                if(motion_is_lasercut(gc_state.modal.motion)) {
+                    if(gc_parser_flags.laser_disable)
+                        gc_parser_flags.spindle_force_sync = On; // Change from G1/2/3 motion mode.
+                } else if(!gc_parser_flags.laser_disable) // When changing to a G1 motion mode without axis words from a non-G1/2/3 motion mode.
+                    gc_parser_flags.spindle_force_sync = On;
+            }
         }
-
-        gc_state.is_rpm_rate_adjusted = sspindle->state.ccw && !gc_parser_flags.laser_disable;
     }
 
     // [0. Non-specific/common error-checks and miscellaneous setup]:
@@ -3862,8 +4190,8 @@ status_code_t gc_execute_block (char *block)
     plan_data.line_number = gc_state.line_number = (line_number_t)gc_block.values.n; // Record data for planner use.
 
     // [1. Comments feedback ]: Extracted in protocol.c if HAL entry point provided
-    if(message && !check_mode && (plan_data.message = malloc(strlen(message) + 1)))
-        strcpy(plan_data.message, message);
+    plan_data.message = gc_state.message;
+    gc_state.message = NULL;
 
     // [2. Set feed rate mode ]:
     if(command_words.G5)
@@ -3917,7 +4245,7 @@ status_code_t gc_execute_block (char *block)
 
         gc_state.tool_pending = (tool_id_t)gc_block.values.t;
 
-        if(!check_mode) {
+        if(!gc_parser_flags.check_mode) {
 
             bool set_current;
             tool_data_t *tool = tool_get_pending(gc_state.tool_pending, NULL);
@@ -3959,11 +4287,6 @@ status_code_t gc_execute_block (char *block)
 
         switch(port_command) {
 
-            case IoMCode_OutputOnSynced:
-            case IoMCode_OutputOffSynced:
-                add_output_command(&gc_block.output_command);
-                break;
-
             case IoMCode_OutputOnImmediate:
             case IoMCode_OutputOffImmediate:
                 ioport_digital_out(gc_block.output_command.port, gc_block.output_command.value != 0.0f);
@@ -3974,65 +4297,69 @@ status_code_t gc_execute_block (char *block)
                 report_add_realtime(Report_M66Result);
                 break;
 
-            case IoMCode_AnalogOutSynced:
-                add_output_command(&gc_block.output_command);
-                break;
-
             case IoMCode_AnalogOutImmediate:
                 ioport_analog_out(gc_block.output_command.port, gc_block.output_command.value);
                 break;
+
+            default: break; // Command is queued at validation
         }
     }
 
     // [6. Change tool ]: Delegated to (possible) driver implementation
-    if(command_words.M6 && gc_block.tool_action == ToolAction_Change && !check_mode) {
+    if(command_words.M6 && gc_block.tool_action == ToolAction_Change) {
 
-        pending_tool = tool_get_pending(gc_state.tool_pending, plan_data.message ? NULL : &plan_data.message);
+        if(!gc_parser_flags.check_mode) {
 
-        protocol_buffer_synchronize();
+            pending_tool = tool_get_pending(gc_state.tool_pending, &plan_data.message);
 
-        if(plan_data.message) {
-            gc_output_message(plan_data.message);
+            protocol_buffer_synchronize();
+
+            if(plan_data.message) {
+                gc_output_message(plan_data.message);
+                plan_data.message = NULL;
+            }
+
+            if(pending_tool->tool_id != gc_state.tool->tool_id) {
+
+                if(grbl.on_tool_selected) {
+
+                    spindle_state_t state = sspindle ? sspindle->state : (spindle_state_t){0};
+
+                    grbl.on_tool_selected(pending_tool);
+
+                    if(sspindle && state.value != sspindle->state.value) {
+                        command_words.M7 = On;
+                        gc_block.spindle_modal.state = sspindle->state;
+                    }
+                }
+
+                bool macro_toolchange = false;
+
+                if(hal.tool.change) { // ATC
+                    if((int_value = (uint_fast16_t)hal.tool.change(&gc_state)) != Status_OK) {
+    #if NGC_EXPRESSIONS_ENABLE
+                        if(!(macro_toolchange = (int_value == Status_Unhandled)))
+    #endif
+                            RETURN((status_code_t)int_value);
+                    }
+                    report_add_realtime(Report_Tool);
+                } else { // Manual
+                    int_value = (uint_fast16_t)Status_OK;
+                    gc_state.flags.tool_change = true;
+                    system_set_exec_state_flag(EXEC_TOOL_CHANGE);   // Set up program pause for manual tool change
+                    protocol_execute_realtime();                    // Execute...
+                }
+
+                if(!(macro_toolchange || state_get() == STATE_TOOL_CHANGE))
+                    gc_tool_changed();
+                else if(grbl.tool_table.n_tools && command_words.G8 && gc_block.modal.tool_offset_mode == ToolLengthOffset_Enable) {
+                    command_words.G8 = Off;
+                    gc_state.g43_pending = gc_block.values.h > 0.0f ? (tool_id_t)gc_block.values.h : pending_tool->tool_id;
+                }
+            }
+        } else if(plan_data.message) {
+            free(plan_data.message);
             plan_data.message = NULL;
-        }
-
-        if(pending_tool->tool_id != gc_state.tool->tool_id) {
-
-            if(grbl.on_tool_selected) {
-
-                spindle_state_t state = sspindle ? sspindle->state : (spindle_state_t){0};
-
-                grbl.on_tool_selected(pending_tool);
-
-                if(sspindle && state.value != sspindle->state.value) {
-                    command_words.M7 = On;
-                    gc_block.spindle_modal.state = sspindle->state;
-                }
-            }
-
-            bool macro_toolchange = false;
-
-            if(hal.tool.change) { // ATC
-                if((int_value = (uint_fast16_t)hal.tool.change(&gc_state)) != Status_OK) {
-#if NGC_EXPRESSIONS_ENABLE
-                    if(!(macro_toolchange = (int_value == Status_Unhandled)))
-#endif
-                        RETURN((status_code_t)int_value);
-                }
-                report_add_realtime(Report_Tool);
-            } else { // Manual
-                int_value = (uint_fast16_t)Status_OK;
-                gc_state.tool_change = true;
-                system_set_exec_state_flag(EXEC_TOOL_CHANGE);   // Set up program pause for manual tool change
-                protocol_execute_realtime();                    // Execute...
-            }
-
-            if(!(macro_toolchange || state_get() == STATE_TOOL_CHANGE))
-                gc_tool_changed();
-            else if(grbl.tool_table.n_tools && command_words.G8 && gc_block.modal.tool_offset_mode == ToolLengthOffset_Enable) {
-                command_words.G8 = Off;
-                gc_state.g43_pending = gc_block.values.h > 0.0f ? (tool_id_t)gc_block.values.h : pending_tool->tool_id;
-            }
         }
     }
 
@@ -4061,12 +4388,12 @@ status_code_t gc_execute_block (char *block)
                         }
                     }
 
-                    if((spindle_ok ? false : (!spindle_ok || spindle_event)) && grbl.on_spindle_programmed)
+                    if((spindle_ok ? false : (!spindle_ok || gc_parser_flags.spindle_event)) && grbl.on_spindle_programmed)
                         grbl.on_spindle_programmed(sys_spindle->hal, sys_spindle->state, sys_spindle->rpm, sys_spindle->rpm_mode);
                 }
             } while(idx);
 
-            spindle_event = false;
+            gc_parser_flags.spindle_event = false;
 
         } else
 
@@ -4077,19 +4404,17 @@ status_code_t gc_execute_block (char *block)
             if((spindle_ok = spindle_set_state_synced(sspindle->hal, gc_block.spindle_modal.state, plan_data.spindle.rpm, sspindle->rpm_mode)))
                 sspindle->state = sspindle->hal->param->state = gc_block.spindle_modal.state;
 
-            spindle_event = !spindle_ok;
+            gc_parser_flags.spindle_event = !spindle_ok;
         }
 
         sys.override.control.spindle_wait_disable = Off;
 
-        if(spindle_event && grbl.on_spindle_programmed)
+        if(gc_parser_flags.spindle_event && grbl.on_spindle_programmed)
             grbl.on_spindle_programmed(sspindle->hal, sspindle->state, plan_data.spindle.rpm, sspindle->rpm_mode);
     }
 
     if(sspindle != NULL)
         gc_state.spindle = sspindle; // for now
-
-#if NGC_PARAMETERS_ENABLE
 
     // [7.1 Modal state actions ]:
     switch(gc_block.state_action) {
@@ -4138,8 +4463,10 @@ status_code_t gc_execute_block (char *block)
 
                 if(actions->command.M9) {
                     actions->command.M9 = Off;
-                    plan_feed_override(snapshot->override.feed_rate, snapshot->override.rapid_rate);
+                    gc_state.modal.override_ctrl = gc_block.modal.override_ctrl;
                 }
+
+                plan_feed_override(snapshot->override.feed_rate, snapshot->override.rapid_rate);
 
                 if(actions->command.M8) {
                     actions->command.M8 = Off;
@@ -4163,11 +4490,12 @@ status_code_t gc_execute_block (char *block)
             break;
     }
 
-#endif // NGC_PARAMETERS_ENABLE
-
     // Record data for planner use.
 
     plan_data.feed_rate = gc_state.feed_rate;
+#if ENABLE_ACCELERATION_PROFILES
+    plan_data.acceleration_factor = gc_state.modal.acceleration_factor = gc_block.modal.acceleration_factor;
+#endif
 
     if(gc_state.modal.feed_mode == FeedMode_InverseTime)
         plan_data.condition.inverse_time = On; // Set condition flag for planner use.
@@ -4178,8 +4506,8 @@ status_code_t gc_execute_block (char *block)
 // TODO: Recheck spindle running in CCS mode (is_rpm_pos_adjusted == On)?
 
     plan_data.spindle.state = gc_state.spindle->state; // Set condition flag for planner use.
-    plan_data.condition.is_rpm_rate_adjusted = gc_state.is_rpm_rate_adjusted;
-    plan_data.condition.is_laser_ppi_mode = gc_state.is_rpm_rate_adjusted && gc_state.is_laser_ppi_mode;
+    if((plan_data.condition.is_rpm_rate_adjusted = laser && !gc_parser_flags.laser_disable && laser->state.on && laser->state.ccw))
+        plan_data.condition.is_laser_ppi_mode = gc_state.flags.is_laser_ppi_mode;
 
     // [8. Coolant control ]:
     if(command_words.M8) {
@@ -4201,13 +4529,13 @@ status_code_t gc_execute_block (char *block)
             plan_feed_override(0, 0);
         }
 
-        gc_state.modal.override_ctrl = gc_block.modal.override_ctrl;
+        plan_data.overrides = gc_state.modal.override_ctrl = gc_block.modal.override_ctrl;
 
         mc_override_ctrl_update(gc_state.modal.override_ctrl); // NOTE: must be called last!
     }
 
     // [9a. User defined M commands ]:
-    if(gc_block.user_mcode && !check_mode) {
+    if(gc_block.user_mcode && !gc_parser_flags.check_mode) {
 
         if(gc_block.user_mcode_sync)
             protocol_buffer_synchronize(); // Ensure user defined mcode is executed when specified in program.
@@ -4229,12 +4557,34 @@ status_code_t gc_execute_block (char *block)
     if(command_words.G2)
         gc_state.modal.plane_select = gc_block.modal.plane_select;
 
+    if(gc_parser_flags.scale_changed) {
+
+        gc_state.modal.scaling_active = gc_block.modal.scaling_active;
+
+        memcpy(&gc_state.modal.scale_factor, &gc_block.modal.scale_factor, sizeof(scale_factor_t));
+
+        report_add_realtime(Report_Scaling);
+    }
+
     // [12. Set length units ]:
     if(command_words.G6)
         gc_state.modal.units_imperial = gc_block.modal.units_imperial;
 
+#if CUTTER_COMP_ENABLE
+
+    // [13. Cutter radius compensation ]:
+    if(command_words.G7) {
+
+        if(!cc_enable(&gc_block.modal.cutter_comp, plane, (coord_data_t *)gc_state.position)) {
+            gc_block.modal.cutter_comp.side = CComp_Off;
+            RETURN(Status_GcodeUnsupportedCommand);
+        }
+
+        memcpy(&gc_state.modal.cutter_comp, &gc_block.modal.cutter_comp, sizeof(gc_ccomp_t));
+    }
+#else
     // [13. Cutter radius compensation ]: G41/42 NOT SUPPORTED
-    // gc_state.modal.cutter_comp = gc_block.modal.cutter_comp; // NOTE: Not needed since always disabled.
+#endif
 
     // [14. Tool length compensation ]: G43, G43.1 and G49 supported. G43 supported when grbl.tool_table.n_tools > 0.
     // NOTE: If G43 were supported, its operation wouldn't be any different from G43.1 in terms
@@ -4336,7 +4686,7 @@ status_code_t gc_execute_block (char *block)
             if(axis_command)
                 mc_line(gc_block.values.xyz, &plan_data);
 #if N_AXIS > 3
-            if(gc_block.rotary_wrap.mask) {
+            if(gc_block.rotary_wrap.mask && !gc_parser_flags.check_mode) {
 
                 coord_data_t wrap_target;
 
@@ -4358,21 +4708,23 @@ status_code_t gc_execute_block (char *block)
                     }
                 }
 
-                sync_position();
-                mc_line(wrap_target.values, &plan_data);
-                protocol_buffer_synchronize();
+                if(!gc_parser_flags.check_mode) {
+                    sync_position();
+                    mc_line(wrap_target.values, &plan_data);
+                    protocol_buffer_synchronize();
 
-                for(idx = Z_AXIS + 1; idx < N_AXIS; idx++) {
-                    if(bit_istrue(gc_block.rotary_wrap.mask, bit(idx)))
-                        sys.position[idx] = lroundf(coord_system.data.coord.values[idx] * settings.axis[idx].steps_per_mm);
+                    for(idx = Z_AXIS + 1; idx < N_AXIS; idx++) {
+                        if(bit_istrue(gc_block.rotary_wrap.mask, bit(idx)))
+                            sys.position[idx] = lroundf(coord_system.data.coord.values[idx] * settings.axis[idx].steps_per_mm);
+                    }
+
+                    sync_position();
                 }
-
-                sync_position();
             } else
 #endif // N_AXIS > 3
             mc_line(coord_system.data.coord.values, &plan_data);
             memcpy(gc_state.position, coord_system.data.coord.values, sizeof(coord_data_t));
-            set_scaling(1.0f);
+            gc_parser_flags.scale_changed = set_scaling(&gc_state.modal, 1.0f);
             break;
 
         case NonModal_SetHome_0:
@@ -4445,30 +4797,50 @@ status_code_t gc_execute_block (char *block)
                 //??    gc_state.distance_per_rev = plan_data.feed_rate;
                     // check initial feed rate - fail if zero?
                 }
+#if CUTTER_COMP_ENABLE
+                {
+                    status_code_t status;
+                    if((status = grbl.mc_line(gc_block.values.xyz, &plan_data)) != Status_Handled)
+                        RETURN(status);
+                }
+#else
                 mc_line(gc_block.values.xyz, &plan_data);
-#if NGC_PARAMETERS_ENABLE
+#endif
                 if((command_words.G16 = gc_state.g66_args && gc_state.g66_args->call_level == ngc_call_level()))
                     gc_block.macro_call = gc_state.g66_args->call;
-#endif
                 break;
 
             case MotionMode_Seek:
                 plan_data.condition.rapid_motion = On; // Set rapid motion condition flag.
+#if CUTTER_COMP_ENABLE
+                {
+                    status_code_t status;
+                    if((status = grbl.mc_line(gc_block.values.xyz, &plan_data)) != Status_Handled)
+                        RETURN(status);
+                }
+#else
                 mc_line(gc_block.values.xyz, &plan_data);
-#if NGC_PARAMETERS_ENABLE
+#endif
                 // Run G66 macro?
                 if((command_words.G16 = gc_state.g66_args && gc_state.g66_args->call_level == ngc_call_level()))
                     gc_block.macro_call = gc_state.g66_args->call;
-#endif
                 break;
 
             case MotionMode_CwArc:
             case MotionMode_CcwArc:
                 if(gc_state.modal.feed_mode == FeedMode_UnitsPerRev)
                     plan_data.condition.units_per_rev = plan_data.spindle.state.synchronized = On;
-
+#if CUTTER_COMP_ENABLE
+                {
+                    status_code_t status;
+                    if((status = grbl.mc_arc(gc_block.values.xyz, &plan_data, gc_state.position, gc_block.values.ijk, gc_block.values.r,
+                                              plane, gc_parser_flags.arc_is_clockwise ? -gc_block.arc_turns : gc_block.arc_turns)) != Status_Handled)
+                        RETURN(status);
+                }
+#else
                 mc_arc(gc_block.values.xyz, &plan_data, gc_state.position, gc_block.values.ijk, gc_block.values.r,
                         plane, gc_parser_flags.arc_is_clockwise ? -gc_block.arc_turns : gc_block.arc_turns);
+#endif
                 break;
 
             case MotionMode_CubicSpline:
@@ -4518,6 +4890,35 @@ status_code_t gc_execute_block (char *block)
                 }
                 break;
 
+            case MotionMode_RigidTapping:
+                {
+                    status_code_t status;
+                    gc_override_flags_t overrides = sys.override.control; // Save current override disable status.
+
+                    protocol_buffer_synchronize(); // Wait until any previous moves are finished.
+
+                    if((status = init_sync_motion(&plan_data, gc_block.values.k)) == Status_OK)
+                        status = mc_rigid_tapping(&plan_data, (coord_data_t *)gc_block.values.xyz, (coord_data_t *)gc_state.position, gc_block.values.k, gc_block.values.ijk[I_VALUE]);
+
+                  //  if(status != Status_GcodeUnsupportedCommand)
+                        mc_override_ctrl_update(overrides);  // Wait until synchronized move is finished, then restore previous override disable status.
+
+                    if(status == Status_Unhandled) {
+
+                        if(!ngc_call_push(&gc_state + ngc_call_level()))
+                            RETURN(Status_FlowControlStackOverflow); // [Call level too deep]
+#ifdef A_AXIS
+                        parameter_words_t g33_1_words = (parameter_words_t){ .i = On, .k = On, .x = axis_words.x, .y = axis_words.y, .z = axis_words.z, .a = axis_words.a };
+#else
+                        parameter_words_t g33_1_words = (parameter_words_t){ .i = On, .k = On, .x = axis_words.x, .y = axis_words.y, .z = axis_words.z };
+#endif
+                        g33_1_words.mask = macro_arguments_push(&gc_block.values, g33_1_words, NULL).mask;
+                        RETURN(macro_call(331, (line_number_t)gc_block.values.n, g33_1_words, 1));
+                    } else
+                        RETURN(status);
+                }
+                break;
+
             case MotionMode_Threading:
                 {
                     protocol_buffer_synchronize(); // Wait until any previous moves are finished.
@@ -4534,11 +4935,54 @@ status_code_t gc_execute_block (char *block)
                 }
                 break;
 
+#if LATHE_UVW_OPTION && NGC_EXPRESSIONS_ENABLE
+
+            case MotionMode_LatheFinishing:
+                {
+                    lathe_cycle_arguments_t args = {
+                       .motion = gc_block.modal.motion,
+                       .x = gc_block.values.xyz[X_AXIS],
+                       .z = gc_block.values.xyz[Z_AXIS],
+                       .finish = {
+                           .start_distance = gc_block.values.d,
+                           .end_distance = gc_block.values.e,
+                           .passes = gc_block.values.p
+                       }
+                    };
+                    RETURN(mc_lathe_cycle(&plan_data, (coord_data_t *)gc_state.position, (uint32_t)gc_block.values.q, &args));
+                }
+                break;
+
+            case MotionMode_LatheRoughingZ:
+            case MotionMode_LatheRoughingZ1:
+            case MotionMode_LatheRoughingZ2:
+            case MotionMode_LatheRoughingX:
+            case MotionMode_LatheRoughingX1:
+            case MotionMode_LatheRoughingX2:
+                {
+                    lathe_cycle_arguments_t args = {
+                       .motion = gc_block.modal.motion,
+                       .x = gc_block.values.xyz[X_AXIS],
+                       .z = gc_block.values.xyz[Z_AXIS],
+                       .rough = {
+                           .increment = gc_block.values.ijk[0],
+                           .retract_distance = gc_block.values.r,
+                           .remaining_distance = gc_block.values.d
+                       }
+                    };
+                    RETURN(mc_lathe_cycle(&plan_data, (coord_data_t *)gc_state.position, (uint32_t)gc_block.values.q, &args));
+                }
+                break;
+#endif
+
             case MotionMode_DrillChipBreak:
             case MotionMode_CannedCycle81:
             case MotionMode_CannedCycle82:
             case MotionMode_CannedCycle83:
-            case MotionMode_CannedCycle84:;
+            case MotionMode_CannedCycle84:
+            case MotionMode_CannedCycle85:
+            case MotionMode_CannedCycle86:
+            case MotionMode_CannedCycle89:;
 
                 overrides_t overrides = {};
 
@@ -4580,7 +5024,7 @@ status_code_t gc_execute_block (char *block)
                 break;
         }
 
-        output_commands = plan_data.output_commands;
+        output_commands = plan_data.output_commands; // plan_data.output_commands is set NULL by the planner when queued.
 
         // Do not update position on cancel (already done in protocol_exec_rt_system)
         if(sys.cancel)
@@ -4598,7 +5042,6 @@ status_code_t gc_execute_block (char *block)
 
     if(command_words.G16) switch(gc_block.macro_call) {
 
-#if NGC_PARAMETERS_ENABLE
         case MacroCall_Modal:
         case MacroCall_Modal1:
             if(!ngc_call_push(&gc_state + ngc_call_level()))
@@ -4608,10 +5051,9 @@ status_code_t gc_execute_block (char *block)
 
             RETURN(macro_call((macro_id_t)gc_state.g66_args->values.p, (line_number_t)gc_block.values.n, gc_state.g66_args->words, gc_state.g66_args->values.l));
             break;
-#endif
 
         case MacroCall_NonModal98:
-            if(check_mode) {
+            if(gc_parser_flags.check_mode) {
                 RETURN(macro_add((macro_id_t)gc_block.values.p, (line_number_t)gc_block.values.n, hal.stream.file));
             } else {
                 RETURN(macro_call((macro_id_t)gc_block.values.p, (line_number_t)gc_block.values.n, (parameter_words_t){ .$ = On}, gc_block.values.l));
@@ -4622,8 +5064,10 @@ status_code_t gc_execute_block (char *block)
             break;
     }
 
-    if(plan_data.message)
+    if(plan_data.message) {
         gc_output_message(plan_data.message);
+        plan_data.message = NULL;
+    }
 
     // [21. Program flow ]:
     // M0,M1,M2,M30,M60: Perform non-running program flow actions. During a program pause, the buffer may
@@ -4636,13 +5080,23 @@ status_code_t gc_execute_block (char *block)
             if(grbl.on_macro_return)
                 grbl.on_macro_return();
             else if(grbl.on_program_completed)
-                grbl.on_program_completed(gc_state.modal.program_flow, check_mode);
+                grbl.on_program_completed(gc_state.modal.program_flow, gc_parser_flags.check_mode);
         } else if(gc_state.modal.program_flow == ProgramFlow_Paused || gc_block.modal.program_flow == ProgramFlow_OptionalStop || gc_block.modal.program_flow == ProgramFlow_CompletedM60 || sys.flags.single_block) {
-            if(!check_mode) {
+
+            status_code_t status = grbl.on_program_paused ? grbl.on_program_paused(gc_state.modal.program_flow, gc_parser_flags.check_mode) : Status_Unhandled;
+            if(!(status == Status_Handled || status == Status_Unhandled)) {
+                gc_state.modal.program_flow = ProgramFlow_Running; // Reset program flow.
+                RETURN(status);
+            }
+
+            if(!gc_parser_flags.check_mode) {
                 if(gc_block.modal.program_flow == ProgramFlow_CompletedM60 && hal.pallet_shuttle)
                     hal.pallet_shuttle();
-                system_set_exec_state_flag(EXEC_FEED_HOLD); // Use feed hold for program pause.
-                protocol_execute_realtime(); // Execute suspend.
+
+                if(status == Status_Unhandled) {
+                    system_set_exec_state_flag(EXEC_FEED_HOLD); // Use feed hold for program pause.
+                    protocol_execute_realtime();                // Execute suspend.
+                }
             }
         } else { // == ProgramFlow_Completed
             // Upon program complete, only a subset of g-codes reset to certain defaults, according to
@@ -4650,10 +5104,10 @@ status_code_t gc_execute_block (char *block)
             // and [M-code 7,8,9] reset to [G1,G17,G90,G94,G40,G54,M5,M9,M48]. The remaining modal groups
             // [G-code 4,6,8,10,13,14,15] and [M-code 4,5,6] and the modal words [F,S,T,H] do not reset.
 
-            if(!check_mode && gc_block.modal.program_flow == ProgramFlow_CompletedM30 && hal.pallet_shuttle)
+            if(!gc_parser_flags.check_mode && gc_block.modal.program_flow == ProgramFlow_CompletedM30 && hal.pallet_shuttle)
                 hal.pallet_shuttle();
 
-            gc_state.file_run = false;
+            gc_state.flags.file_run = gc_state.flags.stream_run = false;
             gc_state.modal.motion = MotionMode_Linear;
             gc_block.modal.canned_cycle_active = false;
             gc_state.modal.plane_select = PlaneSelect_XY;
@@ -4661,8 +5115,13 @@ status_code_t gc_execute_block (char *block)
             gc_state.modal.distance_incremental = false;
             gc_state.modal.feed_mode = FeedMode_UnitsPerMin;
 // TODO: check           gc_state.distance_per_rev = 0.0f;
-            // gc_state.modal.cutter_comp = CUTTER_COMP_DISABLE; // Not supported.
-            if(gc_state.modal.g5x_offset.id != CoordinateSystem_G54) {
+
+#if CUTTER_COMP_ENABLE
+            gc_state.flags.ccomp_off = false;
+            gc_state.modal.cutter_comp.side = CComp_Off;
+            cc_enable(&gc_state.modal.cutter_comp, plane, (coord_data_t *)gc_state.position);
+#endif
+            if(gc_state.modal.g5x_offset.id != CoordinateSystem_G54 && !settings.flags.no_restore_coord_sys) {
                 gc_state.modal.g5x_offset.id = CoordinateSystem_G54;
                 report_add_realtime(Report_GWCO);
             }
@@ -4697,10 +5156,12 @@ status_code_t gc_execute_block (char *block)
                 plan_feed_override(DEFAULT_FEED_OVERRIDE, DEFAULT_RAPID_OVERRIDE);
 
             // Execute coordinate change and spindle/coolant stop.
-            if(!check_mode) {
+            if(!gc_parser_flags.check_mode) {
 
-                if(!(settings_read_coord_data(gc_state.modal.g5x_offset.id, &gc_state.modal.g5x_offset.data)))
+                if(!(settings_read_coord_data(gc_state.modal.g5x_offset.id, &gc_state.modal.g5x_offset.data))) {
+                    gc_state.modal.program_flow = ProgramFlow_Running; // Reset program flow.
                     RETURN(Status_SettingReadFail);
+                }
 
 #if COMPATIBILITY_LEVEL <= 1
                 if(!settings.flags.g92_is_volatile) {
@@ -4719,16 +5180,13 @@ status_code_t gc_execute_block (char *block)
             }
 
             if(grbl.on_program_completed)
-                grbl.on_program_completed(gc_state.modal.program_flow, check_mode);
+                grbl.on_program_completed(gc_state.modal.program_flow, gc_parser_flags.check_mode);
 
             // Clear any pending output commands etc...
             gc_at_exit(hal.stream.state.m98_macro_prescan ? Status_Handled : Status_UserException);
-
-#if NGC_PARAMETERS_ENABLE
             ngc_modal_state_invalidate();
-#endif
 
-            if(!check_mode || !settings.flags.m98_prescan_enable)
+            if(!gc_parser_flags.check_mode || !settings.flags.m98_prescan_enable)
                 grbl.report.feedback_message(Message_ProgramEnd);
         }
         gc_state.modal.program_flow = ProgramFlow_Running; // Reset program flow.

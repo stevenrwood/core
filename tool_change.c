@@ -107,12 +107,10 @@ FLASHMEM static void change_completed (void)
     if(grbl.on_probe_completed == onProbeCompleted)
         grbl.on_probe_completed = on_probe_completed;
 
-    gc_state.tool_change = probe_toolsetter = false;
+    gc_state.flags.tool_change = probe_toolsetter = false;
 
-#ifndef NO_SAFETY_DOOR_SUPPORT
-    if(hal.control.get_state().safety_door_ajar && hal.signals_cap.safety_door_ajar)
-        system_set_exec_state_flag(EXEC_SAFETY_DOOR);
-#endif
+//    if(hal.control.get_state().safety_door_ajar && hal.signals_cap.safety_door_ajar)
+//        system_set_exec_state_flag(EXEC_SAFETY_DOOR);
 }
 
 // Reset claimed HAL entry points on soft restart.
@@ -244,10 +242,8 @@ FLASHMEM static void execute_return_from_g30 (void *data)
         }
     }
 
-    if(ok) {
-        protocol_buffer_synchronize();
+    if(ok && protocol_buffer_synchronize())
         sync_position();
-    }
 
     change_at_g30 = execute_posted = false;
 }
@@ -476,10 +472,10 @@ FLASHMEM static status_code_t tool_change (parser_state_t *parser_state)
     hal.coolant.set_state((coolant_state_t){0});
 
     execute_posted = false;
-    probe_toolsetter = grbl.on_probe_toolsetter != NULL &&
-                       (settings.tool_change.mode == ToolChange_Manual ||
-                         settings.tool_change.mode == ToolChange_Manual_G59_3 ||
-                          settings.tool_change.mode == ToolChange_SemiAutomatic);
+    probe_toolsetter = !!grbl.on_probe_toolsetter &&
+                        (settings.tool_change.mode == ToolChange_Manual ||
+                          settings.tool_change.mode == ToolChange_Manual_G59_3 ||
+                           settings.tool_change.mode == ToolChange_SemiAutomatic);
 
     // Save current position.
     system_convert_array_steps_to_mpos(previous.values, sys.position);
@@ -536,15 +532,17 @@ FLASHMEM static status_code_t tool_change (parser_state_t *parser_state)
     }
 #endif
 
-    protocol_buffer_synchronize();
-    sync_position();
+    if(protocol_buffer_synchronize()) {
 
-    // Enter tool change mode, waits for cycle start to continue.
-    parser_state->tool_change = true;
-    system_set_exec_state_flag(EXEC_TOOL_CHANGE);   // Set up program pause for manual tool change
-    protocol_execute_realtime();                    // Execute...
+        sync_position();
 
-    return Status_OK;
+        // Enter tool change mode, waits for cycle start to continue.
+        parser_state->flags.tool_change = true;
+        system_set_exec_state_flag(EXEC_TOOL_CHANGE);   // Set up program pause for manual tool change
+        protocol_execute_realtime();                    // Execute...
+    }
+
+    return ABORTED ? Status_Reset : Status_OK;
 }
 
 // Claim HAL tool change entry points and clear current tool offsets.
@@ -608,7 +606,7 @@ FLASHMEM status_code_t tc_probe_workpiece (void)
 
 #if COMPATIBILITY_LEVEL <= 1
     if(probe_toolsetter)
-        plan_data.condition.probing_toolsetter = grbl.on_probe_toolsetter(next_tool, NULL, system_xy_at_fixture(CoordinateSystem_G59_3, TOOLSETTER_RADIUS), true);
+        plan_data.condition.probing_toolsetter = grbl.on_probe_toolsetter(next_tool, NULL, system_at_fixture(settings.mode == Mode_Lathe ? X_AXIS : Z_AXIS, CoordinateSystem_G59_3, TOOLSETTER_RADIUS), true);
 #endif
 
     // Get current position.

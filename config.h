@@ -32,6 +32,13 @@ specific needs, i.e. performance tuning or adjusting to non-typical machines.
 #ifndef _GRBL_CONFIG_H_
 #define _GRBL_CONFIG_H_
 
+#ifndef Off
+#define Off 0
+#endif
+#ifndef On
+#define On 1
+#endif
+
 // Compile time only default configuration
 
 /*! \def N_AXIS
@@ -116,10 +123,9 @@ generate a solution.
 #define SPINDLE_NPWM_PIECES 4 // Number of pieces for spindle RPM linearization, max 4.
 #endif
 
-#include "nuts_bolts.h"
+// --- Kinematics options ---
 
 //#define KINEMATICS_API // Uncomment to add HAL entry points for custom kinematics
-
 
 /*! \def WALL_PLOTTER
 \brief Enable wall plotter kinematics.
@@ -150,6 +156,14 @@ Experimental - testing required and homing needs to be worked out.
 #define POLAR_ROBOT Off
 #endif
 
+/*! \def RTCP_AC
+\brief Enable RTCP AC kinematics.
+Experimental - verification required. Needs XYZAC axes configured.
+*/
+#if !defined RTCP_AC || defined __DOXYGEN__
+#define RTCP_AC Off
+#endif
+
 /*! \def COREXY
 \brief Enable CoreXY kinematics. Use ONLY with CoreXY machines.
 <br>__IMPORTANT:__ If homing is enabled, you must reconfigure the homing cycle \#defines above to
@@ -174,6 +188,10 @@ have the same steps per mm internally.
 <br> To be used when the screw pitch is not equal. The highest numbered axis is claimed for the second motor.
 */
 //#define ASYMMETRIC_AUTO_SQUARE Y_AXIS	// Uncomment to enable
+
+// --- End of kinematics ---
+
+#include "nuts_bolts.h"
 
 /*! \def CHECK_MODE_DELAY
 \brief
@@ -210,6 +228,10 @@ or EMI triggering the related interrupt falsely or too many times.
 
 #if !defined ENABLE_JERK_ACCELERATION || defined __DOXYGEN__
 #define ENABLE_JERK_ACCELERATION Off // Enable to use 3rd order acceleration calculations. May need more processing power, a FPU will help.
+#endif
+
+#if !defined CUTTER_COMP_ENABLE || defined __DOXYGEN__
+#define CUTTER_COMP_ENABLE Off
 #endif
 
 // -
@@ -552,14 +574,6 @@ Some LinuxCNC extensions are supported, conditionals and subroutines are not.
 */
 #if !defined NGC_EXPRESSIONS_ENABLE || defined __DOXYGEN__
 #define NGC_EXPRESSIONS_ENABLE Off
-#endif
-
-/*! \def NGC_PARAMETERS_ENABLE
-\brief
-Set to \ref On or 1 to enable experimental support for parameters.
-*/
-#if !defined NGC_PARAMETERS_ENABLE || defined __DOXYGEN__
-#define NGC_PARAMETERS_ENABLE On
 #endif
 
 /*! \def NGC_N_ASSIGN_PARAMETERS_PER_BLOCK
@@ -956,7 +970,7 @@ __NOTE:__  Do __NOT__ change! Definitions MUST match #control_signals_t struct b
 #define SIGNALS_CYCLESTART_BIT (1<<2)
 #define SIGNALS_SAFETYDOOR_BIT (1<<3)
 #define SIGNALS_BLOCKDELETE_BIT (1<<4)
-#define SIGNALS_STOPDISABLE_BIT (1<<5)
+#define SIGNALS_STOPENABLE_BIT (1<<5)
 #define SIGNALS_ESTOP_BIT (1<<6)
 #define SIGNALS_PROBE_CONNECTED_BIT (1<<7)
 #define SIGNALS_MOTOR_FAULT_BIT (1<<8)
@@ -966,7 +980,7 @@ __NOTE:__  Do __NOT__ change! Definitions MUST match #control_signals_t struct b
 #define SIGNALS_TLS_OVERTRAVEL_BIT (1<<12)
 #define SIGNALS_PROBE_OVERTRAVEL (1<<13)
 #define SIGNALS_PROBE_TRIGGERED_BIT (1<<14)
-#define SIGNALS_BITMASK (SIGNALS_RESET_BIT|SIGNALS_FEEDHOLD_BIT|SIGNALS_CYCLESTART_BIT|SIGNALS_SAFETYDOOR_BIT|SIGNALS_BLOCKDELETE_BIT|SIGNALS_STOPDISABLE_BIT|SIGNALS_ESTOP_BIT|SIGNALS_PROBE_CONNECTED_BIT|SIGNALS_MOTOR_FAULT_BIT)
+#define SIGNALS_BITMASK (SIGNALS_RESET_BIT|SIGNALS_FEEDHOLD_BIT|SIGNALS_CYCLESTART_BIT|SIGNALS_SAFETYDOOR_BIT|SIGNALS_BLOCKDELETE_BIT|SIGNALS_STOPENABLE_BIT|SIGNALS_ESTOP_BIT|SIGNALS_PROBE_CONNECTED_BIT|SIGNALS_MOTOR_FAULT_BIT)
 ///@}
 
 #endif
@@ -2071,6 +2085,15 @@ For the controller the distance is unitless and and can be in degrees, radians, 
 #endif
 ///@}
 
+/*! @name $701 - Setting_RotaryOptions
+When enabled feed rate for combined rotary and linear motion is converted to inverse time mode..
+*/
+///@{
+#if !defined DEFAULT_ROTARY_FIX_ENABLE || defined __DOXYGEN__
+#define DEFAULT_ROTARY_FIX_ENABLE Off
+#endif
+///@}
+
 /*! @name $680 - Setting_StepperEnableDelay
 Allowed range 0 - 250 milliseconds. Driver adds ~2 milliseconds.
 */
@@ -2231,6 +2254,16 @@ Adds directory entries in $F and $F+ output to allow hierarchical navigation of 
 */
 #if !defined DEFAULT_FS_HIERACHICAL_LISTING || defined __DOXYGEN__
 #define DEFAULT_FS_HIERACHICAL_LISTING Off // Default disabled. Set to \ref On or 1 to enable.
+#endif
+///@}
+
+/*! @name $720 - Settings_MPG_BaudRate
+Default baud rate for MPG stream.
+__NOTE:__ keep $720 options and stream_mpg_set_baud() in sync.
+*/
+///@{
+#if !defined DEFAULT_MPG_BAUD || defined __DOXYGEN__
+#define DEFAULT_MPG_BAUD 1 // 0 = 38400, 1 = 115200, 2 = 230400, 3 = 460800, 4 = 576000, 5 = 921600
 #endif
 ///@}
 
@@ -2457,10 +2490,10 @@ __NOTE:__ Must be a positive values.
 #define N_SYS_SPINDLE 8
 #endif
 
-#if NGC_EXPRESSIONS_ENABLE && !NGC_PARAMETERS_ENABLE
+#ifdef NGC_PARAMETERS_ENABLE
 #undef NGC_PARAMETERS_ENABLE
-#define NGC_PARAMETERS_ENABLE On
 #endif
+#define NGC_PARAMETERS_ENABLE On
 
 #if (REPORT_WCO_REFRESH_BUSY_COUNT < REPORT_WCO_REFRESH_IDLE_COUNT)
   #error "WCO busy refresh is less than idle refresh."
@@ -2589,7 +2622,7 @@ Example signalmasks, replace XXX with the symbol name you want to define sans `_
 <br>`SIGNALS_CYCLESTART_BIT= 4`
 <br>`SIGNALS_SAFETYDOOR_BIT = 8`
 <br>`SIGNALS_BLOCKDELETE_BIT = 16`
-<br>`SIGNALS_STOPDISABLE_BIT = 32`
+<br>`SIGNALS_STOPENABLE_BIT = 32`
 <br>`SIGNALS_ESTOP_BIT = 64`
 <br>`SIGNALS_PROBE_CONNECTED_BIT = 128`
 <br>`SIGNALS_MOTOR_FAULT_BIT = 256`

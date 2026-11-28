@@ -23,6 +23,7 @@
 #define _PROBE_H_
 
 #include "crossbar.h"
+#include "stream.h"
 
 #define N_PROBE_MAX 3
 
@@ -70,5 +71,6 @@ typedef union {
 
 void probe_connected_event (void *data);
 bool probe_add (probe_id_t probe_id, uint8_t port, pin_irq_mode_t irq_mode, void *input, get_probe_input_ptr get_input);
+probe_states_t probes_get_state (void);
 
 #endif // _PROBE_H_

@@ -33,7 +33,7 @@ typedef struct {
 static probe_state_t probe_state = { .connected = On };
 static probe_t probes[N_PROBE_MAX], *probe = NULL;
 
-static void probe_irq_handler (uint8_t port, bool state)
+ISR_CODE static void ISR_FUNC(probe_irq_handler)(uint8_t port, bool state)
 {
     if(probe_state.is_probing) {
         probe_state.triggered = On;
@@ -143,7 +143,7 @@ FLASHMEM static bool is_triggered (probe_id_t probe_id)
 }
 
 // Returns the probe connected and triggered pin states.
-FLASHMEM static probe_state_t get_state (void)
+ISR_CODE static probe_state_t ISR_FUNC(get_state)(void)
 {
     probe_state_t state = { .value = probe_state.value };
 
@@ -196,7 +196,6 @@ FLASHMEM bool probe_add (probe_id_t probe_id, uint8_t port, pin_irq_mode_t irq_m
             break;
     }
 
-    hal.driver_cap.probe_pull_up = On;
     hal.probe.configure = probe_configure;
     hal.probe.connected_toggle = probe_connected_toggle;
     hal.probe.get_caps = probe_get_caps;
@@ -210,6 +209,24 @@ FLASHMEM bool probe_add (probe_id_t probe_id, uint8_t port, pin_irq_mode_t irq_m
         hal.probe.select = probe_select;
 
     return true;
+}
+
+FLASHMEM probe_states_t probes_get_state (void)
+{
+    uint_fast8_t idx;
+    probe_t *probe;
+    probe_states_t states = {0};
+
+    for(idx = 0; idx < N_PROBE_MAX; idx++) {
+        if(probes[idx].get_input) {
+            states.aquired = On;
+            probe = &probes[idx];
+            if(probe->get_input(probe->input) ^ !!(settings.probe.value & probe->inverted_bit.value))
+                states.flags |= (1 << probe->probe_id);
+        }
+    }
+
+    return states;
 }
 
 FLASHMEM void probe_connected_event (void *data)

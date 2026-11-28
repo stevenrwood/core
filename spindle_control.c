@@ -23,14 +23,15 @@
 
 #include <math.h>
 #include <string.h>
-#if ENABLE_SPINDLE_LINEARIZATION
-#include <stdio.h>
-#endif
 
 #include "hal.h"
 #include "protocol.h"
 #include "state_machine.h"
 #include "settings.h"
+
+#if ENABLE_SPINDLE_LINEARIZATION
+#include <stdio.h>
+#endif
 
 #ifndef UNUSED
 #define UNUSED(x) (void)(x)
@@ -49,11 +50,21 @@ typedef struct {
     spindle_param_t param;
     spindle_ptrs_t hal;
     bool enabled;
+    bool activated;
 } spindle_sys_t;
 
 static uint8_t n_spindle = 0;
-static spindle_sys_t sys_spindle[N_SYS_SPINDLE] = {0};
+
+#if N_SYS_SPINDLE == 1
+#define N_ENA_SPINDLE N_SPINDLE_SELECTABLE
+#else
+#define N_ENA_SPINDLE N_SYS_SPINDLE
+#endif
+
+static spindle_sys_t sys_spindle[N_ENA_SPINDLE] = {0};
 static spindle_reg_t spindles[N_SPINDLE] = {0}, *pwm_spindle = NULL;
+static spindle_sys_t *active_spindle = &sys_spindle[0];
+
 static const spindle_data_ptrs_t *encoder;
 
 FLASHMEM static void spindle_init (void *data)
@@ -69,13 +80,18 @@ FLASHMEM static void spindle_init (void *data)
 \param spindle_num spindle number to set as enabled as a \ref spindle_num_t.
 \returns \a true if succsesful, \a false if not.
 */
-FLASHMEM static bool spindle_activate (spindle_id_t spindle_id, spindle_num_t spindle_num)
+FLASHMEM static bool spindle_activate (spindle_reg_t *spindle)
 {
     bool ok;
-    spindle_reg_t *spindle;
+#if N_SYS_SPINDLE > 1
+    static spindle_sys_t *active_spindle = &sys_spindle[0];
+#endif
+
+    if(spindle->hal.spindle_num == -1)
+        spindle->hal.spindle_num = 0;
 
     // Always configure PWM spindle on startup to ensure outputs are set correctly.
-    if(pwm_spindle && pwm_spindle->cfg->config && pwm_spindle != &spindles[spindle_id]) {
+    if(pwm_spindle && pwm_spindle->cfg->config) {
 
         if(!pwm_spindle->hal.cap.rpm_range_locked) {
             pwm_spindle->hal.rpm_min = settings.pwm_spindle.rpm_min;
@@ -86,11 +102,9 @@ FLASHMEM static bool spindle_activate (spindle_id_t spindle_id, spindle_num_t sp
     }
     pwm_spindle = NULL;
 
-    if((ok = spindle_id >= 0 && spindle_id < n_spindle && !!spindles[spindle_id].cfg)) {
+    if((ok = !!spindle->cfg)) {
 
-        spindle = &spindles[spindle_id];
-
-        if(sys_spindle[spindle_num].enabled && sys_spindle[spindle_num].hal.id != spindle_id && sys_spindle[spindle_num].hal.set_state)
+        if(active_spindle != &sys_spindle[spindle->hal.spindle_num] && active_spindle->activated && active_spindle->hal.set_state)
             gc_spindle_off(); // TODO: switch off only the default spindle?
 
         if(!spindle->hal.cap.rpm_range_locked) {
@@ -113,23 +127,24 @@ FLASHMEM static bool spindle_activate (spindle_id_t spindle_id, spindle_num_t sp
                 ok = grbl.on_spindle_select(&spindle_hal);
 
             if(ok) {
-                sys_spindle[spindle_num].enabled = true;
-                sys_spindle[spindle_num].param.hal = &sys_spindle[spindle_num].hal;
-                if(sys_spindle[spindle_num].param.override_pct == 0)
-                    sys_spindle[spindle_num].param.override_pct = DEFAULT_SPINDLE_RPM_OVERRIDE;
-                sys_spindle[spindle_num].param.option.ramp_up = sys_spindle[spindle_num].param.option.ramp_down = sys_spindle[spindle_num].param.option.ignore_delays = Off;
+                active_spindle = &sys_spindle[spindle->hal.spindle_num];
+                active_spindle->enabled = active_spindle->activated = true;
+                active_spindle->param.hal = &active_spindle->hal;
+                if(active_spindle->param.override_pct == 0)
+                    active_spindle->param.override_pct = DEFAULT_SPINDLE_RPM_OVERRIDE;
+                active_spindle->param.option.ramp_up = active_spindle->param.option.ramp_down = active_spindle->param.option.ignore_delays = Off;
                 if(spindle_hal.type == SpindleType_PWM) {
                     if(!spindle_hal.cap.laser && spindle_hal.context.pwm->flags.ramp_pwm ) {
-                        sys_spindle[spindle_num].param.option.ramp_up = settings.spindle.on_delay > 0;
-                        sys_spindle[spindle_num].param.option.ramp_down = settings.spindle.off_delay > 0;
+                        active_spindle->param.option.ramp_up = settings.spindle.on_delay > 0;
+                        active_spindle->param.option.ramp_down = settings.spindle.off_delay > 0;
                     }
-                    if(!sys_spindle[spindle_num].param.option.ramp_up)
-                        sys_spindle[spindle_num].param.option.ignore_delays = spindle_hal.context.pwm->settings->flags.ignore_delays;
+                    if(!active_spindle->param.option.ramp_up)
+                        active_spindle->param.option.ignore_delays = spindle_hal.context.pwm->settings->flags.ignore_delays;
                 }
-                spindle_hal.param = &sys_spindle[spindle_num].param;
-                memcpy(&sys_spindle[spindle_num].hal, &spindle_hal, sizeof(spindle_ptrs_t));
+                spindle_hal.param = &active_spindle->param;
+                memcpy(&active_spindle->hal, &spindle_hal, sizeof(spindle_ptrs_t));
                 if(grbl.on_spindle_selected)
-                    grbl.on_spindle_selected(&sys_spindle[spindle_num].hal);
+                    grbl.on_spindle_selected(&active_spindle->hal);
 #if N_SPINDLE > 1
                 report_add_realtime(Report_SpindleId);
 #endif
@@ -159,13 +174,15 @@ FLASHMEM spindle_id_t spindle_register (const spindle_ptrs_t *spindle, const cha
         spindles[n_spindle].name = name;
         memcpy(&spindles[n_spindle].hal, spindles[n_spindle].cfg, sizeof(spindle_ptrs_t));
         spindles[n_spindle].hal.id = n_spindle;
-
+#if N_SPINDLE > 1
+        spindles[n_spindle].hal.spindle_num = -1;
+#endif
         if(spindle->type == SpindleType_PWM) {
             if(pwm_spindle == NULL) {
                 pwm_spindle = &spindles[n_spindle];
                 hal.driver_cap.pwm_spindle = On;
-            } else
-                task_run_on_startup(spindle_init, &spindles[n_spindle]);
+            } // else
+              //  task_run_on_startup(spindle_init, &spindles[n_spindle]);
         }
 
         if(n_spindle == 0)
@@ -189,14 +206,30 @@ FLASHMEM spindle_num_t spindle_enable (spindle_id_t spindle_id)
     spindle_num_t spindle_num = -1;
 
     if(spindle_id >= 0 && spindle_id < n_spindle) do {
-        if(!sys_spindle[idx].enabled && spindle_activate(spindle_id, idx))
-            spindle_num = idx;
-    } while(++idx < N_SYS_SPINDLE && spindle_num == -1);
+
+        spindle_reg_t *spindle = &spindles[spindle_id];
+
+#if N_SYS_SPINDLE == 1
+        if(!sys_spindle[idx].enabled) {
+            spindle->hal.spindle_num = spindle_num = idx;
+            sys_spindle[idx].enabled = true;
+            memcpy(&sys_spindle[idx].hal, &spindle->hal, sizeof(spindle_ptrs_t));
+            if(spindle->hal.type != SpindleType_VFD && (spindle->init_ok = spindle->hal.config == NULL || spindle->hal.config(&spindle->hal)))
+                spindle->hal.set_state(&spindle->hal, (spindle_state_t){0}, 0.0f);
+        }
+#else
+        if(!sys_spindle[idx].enabled) {
+            spindle->hal.spindle_num = idx;
+            if(spindle_activate(spindle))
+                spindle_num = idx;
+        }
+#endif
+    } while(++idx < N_ENA_SPINDLE && spindle_num == -1);
 
     return spindle_num;
 }
 
-/*! \brief Enables a spindle and sets it as default spindle (spindle number 0).
+/*! \brief Enables a spindle and sets it as the active spindle.
 \param spindle_id spindle id as a \ref spindle_id_t.
 \returns \a true if succsesful, \a false if not.
 */
@@ -207,7 +240,8 @@ FLASHMEM bool spindle_select (spindle_id_t spindle_id)
         spindle_add_null();
     }
 
-    return (sys_spindle[0].enabled && sys_spindle[0].hal.id == spindle_id) || spindle_activate(spindle_id, 0);
+    return (active_spindle->hal.id == spindle_id && active_spindle->activated) ||
+            (spindle_id >= 0 && spindle_id < n_spindle && spindle_activate(&spindles[spindle_id]));
 }
 
 
@@ -227,7 +261,7 @@ FLASHMEM spindle_ptrs_t *spindle_get_hal (spindle_id_t spindle_id, spindle_hal_t
 
     if(hal == SpindleHAL_Active) {
 
-        uint_fast8_t idx = N_SYS_SPINDLE;
+        uint_fast8_t idx = N_ENA_SPINDLE;
 
         do {
             idx--;
@@ -282,26 +316,29 @@ May be used by the driver on spindle initialization or when spindle settings has
 */
 FLASHMEM void spindle_update_caps (spindle_ptrs_t *spindle, spindle_pwm_t *pwm_caps)
 {
-    uint_fast8_t idx = N_SYS_SPINDLE;
+    uint_fast8_t idx = N_ENA_SPINDLE;
 
     spindle->type = pwm_caps ? SpindleType_PWM : SpindleType_Basic;
     spindle->cap.laser = !!pwm_caps && !pwm_caps->flags.laser_mode_disable && !!spindle->update_pwm && settings.mode == Mode_Laser;
     spindle->pwm_off_value = pwm_caps ? pwm_caps->off_value : 0;
 
     do {
-        idx--;
-        if(sys_spindle[idx].enabled && spindle->id == sys_spindle[idx].hal.id) {
-            sys_spindle[idx].hal.type = spindle->type;
-            sys_spindle[idx].hal.rpm_min =  spindle->rpm_min;
-            sys_spindle[idx].hal.rpm_max =  spindle->rpm_max;
-            sys_spindle[idx].hal.pwm_off_value =  spindle->pwm_off_value;
-            if((sys_spindle[idx].hal.cap.laser = spindle->cap.laser) || spindle->type != SpindleType_PWM || !spindle->context.pwm->flags.ramp_pwm)
-                sys_spindle[idx].param.option.ramp_up = sys_spindle[idx].param.option.ramp_down = Off;
+        spindle_sys_t *sspindle = &sys_spindle[--idx];
+
+        if(sspindle->enabled && spindle->id == sspindle->hal.id) {
+            sspindle->hal.type = spindle->type;
+            sspindle->hal.rpm_min = spindle->rpm_min;
+            sspindle->hal.rpm_max = spindle->rpm_max;
+            sspindle->hal.pwm_off_value = spindle->pwm_off_value;
+            if((sspindle->hal.cap.laser = spindle->cap.laser) || spindle->type != SpindleType_PWM || !spindle->context.pwm->flags.ramp_pwm)
+                sspindle->param.option.ramp_up = sspindle->param.option.ramp_down = Off;
             else {
-                sys_spindle[idx].param.option.ramp_up = settings.spindle.on_delay > 0;
-                sys_spindle[idx].param.option.ramp_down = settings.spindle.off_delay > 0;
+                sspindle->param.option.ramp_up = settings.spindle.on_delay > 0;
+                sspindle->param.option.ramp_down = settings.spindle.off_delay > 0;
             }
-            sys_spindle[idx].param.option.ignore_delays = spindle->type == SpindleType_PWM && !sys_spindle[idx].param.option.ramp_up && spindle->context.pwm->settings->flags.ignore_delays;
+            if(sspindle->hal.cap.laser)
+                sspindle->hal.cap.at_speed = Off;
+            sspindle->param.option.ignore_delays = spindle->type == SpindleType_PWM && !sspindle->param.option.ramp_up && spindle->context.pwm->settings->flags.ignore_delays;
             break;
         }
     } while(idx);
@@ -323,7 +360,7 @@ FLASHMEM bool spindle_get_id (uint8_t ref_id, spindle_id_t *spindle_id)
     bool ok = false;
     uint_fast8_t idx;
 
-    *spindle_id = 0;
+    *spindle_id = -1;
 
     for(idx = 0; idx < n_spindle; idx++) {
         if((ok = spindles[idx].cfg->ref_id == ref_id)) {
@@ -367,7 +404,11 @@ FLASHMEM void spindle_bind_encoder (const spindle_data_ptrs_t *encoder_data)
 
         spindle = spindle_get(spindle_get_num(idx));
 
-        if(encoder_data && spindles[idx].hal.ref_id == settings.spindle.encoder_spindle) {
+        if(spindles[idx].hal.cap.laser) {
+            spindles[idx].hal.get_data = NULL;
+            spindles[idx].hal.reset_data = NULL;
+            spindles[idx].hal.cap.at_speed = Off;
+        } else if(encoder_data && spindles[idx].hal.ref_id == settings.spindle.encoder_spindle) {
             spindles[idx].hal.get_data = encoder_data->get;
             spindles[idx].hal.reset_data = encoder_data->reset;
             spindles[idx].hal.cap.at_speed = spindles[idx].hal.cap.variable;
@@ -416,14 +457,10 @@ FLASHMEM bool spindle_enumerate_spindles (spindle_enumerate_callback_ptr callbac
         spindle.id = idx;
         spindle.ref_id = spindles[idx].cfg->ref_id;
         spindle.name = spindles[idx].name;
-        spindle.num = spindle_get_num(idx);
+        spindle.num = spindles[idx].hal.spindle_num == -1 ? spindle_get_num(idx) : spindles[idx].hal.spindle_num;
         spindle.enabled = spindle.num != -1;
-#if N_SYS_SPINDLE == 1
-        spindle.hal = spindle.enabled && sys_spindle[0].hal.id == spindle.id ? &sys_spindle[0].hal : &spindles[idx].hal;
-#else
-        spindle.hal = spindle.enabled && sys_spindle[spindle.num].hal.id == spindle.id ? &sys_spindle[spindle.num].hal : &spindles[idx].hal;
-#endif
-        spindle.is_current = spindle.enabled && sys_spindle[0].hal.id == idx;
+        spindle.hal = spindle.enabled ? &sys_spindle[spindle.num].hal : &spindles[idx].hal;
+        spindle.is_current = spindle.enabled && active_spindle == &sys_spindle[spindle.num];
 
         if(callback(&spindle, data))
             return true;
@@ -441,10 +478,11 @@ FLASHMEM bool spindle_enumerate_spindles (spindle_enumerate_callback_ptr callbac
 */
 FLASHMEM bool spindle_is_enabled (spindle_num_t spindle_num)
 {
-    if(spindle_num == -1)
-        spindle_num = 0;
+    spindle_sys_t *spindle = spindle_num == -1
+                              ? active_spindle
+                              : (spindle_num >= 0 && spindle_num < N_ENA_SPINDLE ? &sys_spindle[spindle_num] : NULL);
 
-    return spindle_num >= 0 && spindle_num < N_SYS_SPINDLE && sys_spindle[spindle_num].enabled;
+    return spindle && spindle->activated;
 }
 
 /*! \brief Get the handlers (function pointers) etc. associated with an enabled spindle.
@@ -455,7 +493,11 @@ __NOTE:__ do not modify the returned structure!
 */
 FLASHMEM spindle_ptrs_t *spindle_get (spindle_num_t spindle_num)
 {
-    return spindle_num >= 0 && spindle_num < N_SYS_SPINDLE && sys_spindle[spindle_num].enabled ? &sys_spindle[spindle_num].hal : NULL;
+    spindle_sys_t *spindle = spindle_num == -1
+                              ? active_spindle
+                              : (spindle_num >= 0 && spindle_num < N_ENA_SPINDLE ? &sys_spindle[spindle_num] : NULL);
+
+    return spindle && spindle->activated ? &spindle->hal : NULL;
 }
 
 //
@@ -464,18 +506,21 @@ FLASHMEM spindle_ptrs_t *spindle_get (spindle_num_t spindle_num)
 // Null (dummy) spindle, automatically installed if no spindles are registered.
 //
 
+static spindle_state_t null_state;
+
 FLASHMEM static void null_set_state (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
 {
     UNUSED(spindle);
-    UNUSED(state);
     UNUSED(rpm);
+	
+	null_state.mask = state.mask;
 }
 
 FLASHMEM static spindle_state_t null_get_state (spindle_ptrs_t *spindle)
 {
     UNUSED(spindle);
 
-    return (spindle_state_t){0};
+    return null_state;
 }
 
 // Sets spindle speed
@@ -516,7 +561,7 @@ FLASHMEM spindle_id_t spindle_add_null (void)
         .type = SpindleType_Null,
         .cap.variable = Off,
         .cap.at_speed = Off,
-        .cap.direction = Off,
+        .cap.direction = On,
         .set_state = null_set_state,
 #ifdef GRBL_ESP32
         .esp32_off = null_esp32_off,
@@ -543,13 +588,14 @@ FLASHMEM spindle_id_t spindle_add_null (void)
 
 // End null (dummy) spindle.
 
-typedef struct {
+typedef struct rpm_override {
     spindle_ptrs_t *spindle;
     uint16_t delay;
     uint32_t start, end;
     volatile float rpm;
     float rpm_delta;
     float rpm_target;
+    struct rpm_override *next;
 } rpm_override_t;
 
 FLASHMEM static void spindle_ramp_task (void *data)
@@ -575,12 +621,35 @@ FLASHMEM static void spindle_ramp_task (void *data)
     ramp->spindle->update_pwm(ramp->spindle, ramp->spindle->get_pwm(ramp->spindle, ramp->rpm));
 }
 
+FLASHMEM static rpm_override_t *_get_ramp (spindle_ptrs_t *spindle)
+{
+    static rpm_override_t rampd = {0};
+
+    if(rampd.spindle == spindle)
+        return &rampd;
+
+    rpm_override_t *ramp = &rampd;
+
+    if(ramp->spindle == NULL)
+        ramp->spindle = spindle;
+    else {
+        while(ramp->next && ramp->next->spindle != spindle && (ramp = ramp->next));
+
+        if(ramp->next == NULL && (ramp->next = calloc(1, sizeof(rpm_override_t))))
+            ramp->next->spindle = spindle;
+
+        ramp = ramp->next;
+    }
+
+    return ramp;
+}
+
 FLASHMEM static uint16_t spindle_get_ramp (spindle_ptrs_t *spindle, float rpm, float target_rpm, uint16_t delay_ms, rpm_override_t *ramp)
 {
-    ramp->spindle = spindle;
-    ramp->rpm = rpm;
+    if(rpm != -1.0f)
+        ramp->rpm = rpm;
     ramp->rpm_target = target_rpm;
-    ramp->rpm_delta = target_rpm - rpm;
+    ramp->rpm_delta = target_rpm - ramp->rpm;
     ramp->delay = DWELL_TIME_STEP;
 
     uint16_t dly = ((uint16_t)(float)delay_ms * fabsf(ramp->rpm_delta / spindle->rpm_max));
@@ -588,23 +657,28 @@ FLASHMEM static uint16_t spindle_get_ramp (spindle_ptrs_t *spindle, float rpm, f
     ramp->rpm_delta /= (float)(dly / ramp->delay) + 1;
 
     if(ramp->start == 0)
-    ramp->start = hal.get_elapsed_ticks();
+        ramp->start = hal.get_elapsed_ticks();
 
     return dly;
 }
 
 FLASHMEM static bool spindle_ramp_override (spindle_ptrs_t *spindle, float rpm, float target_rpm)
 {
-    static rpm_override_t ramp;
+    rpm_override_t *ramp;
 
-    task_delete(spindle_ramp_task, &ramp);
+    if((ramp = _get_ramp(spindle))) {
 
-    if(ramp.delay)
-        rpm = ramp.rpm;
+        task_delete(spindle_ramp_task, ramp);
 
-    return spindle_get_ramp(spindle, rpm, spindle->param->rpm_overridden, settings.spindle.on_delay, &ramp) &&
-            task_add_delayed(spindle_ramp_task, &ramp, ramp.delay);
+        if(ramp->delay)
+            rpm = ramp->rpm;
 
+        if(!(spindle_get_ramp(spindle, rpm, spindle->param->rpm_overridden, settings.spindle.on_delay, ramp) &&
+             task_add_delayed(spindle_ramp_task, ramp, ramp->delay)))
+            ramp = NULL;
+    }
+
+    return !!ramp;
 }
 
 /*! \brief Set spindle speed override.
@@ -631,8 +705,10 @@ FLASHMEM float spindle_set_override (spindle_ptrs_t *spindle, override_t speed_o
                     spindle->update_pwm(spindle, spindle->get_pwm(spindle, spindle->param->rpm_overridden));
                 else if(spindle->update_rpm)
                     spindle->update_rpm(spindle, spindle->param->rpm_overridden);
-            } else
+            } else {
                 sys.step_control.update_spindle_rpm = On;
+                spindle->param->option.override_pending = state_get() == STATE_HOLD;
+            }
         }
 
         report_add_realtime(Report_Overrides); // Set to report change immediately
@@ -673,31 +749,36 @@ FLASHMEM bool spindle_check_state (spindle_ptrs_t *spindle, spindle_state_t stat
 FLASHMEM static void spindle_ramp (spindle_ptrs_t *spindle, spindle_state_t state, float rpm, float target_rpm, uint16_t delay_ms)
 {
     bool ok = true;
+    rpm_override_t *ramp;
 
-    if(delay_ms > DWELL_TIME_STEP) {
+    if(delay_ms > DWELL_TIME_STEP && (ramp = _get_ramp(spindle))) {
 
-        static rpm_override_t ramp;
+        task_delete(spindle_ramp_task, ramp);
 
-        task_delete(spindle_ramp_task, NULL);
+        if(spindle_get_ramp(spindle, rpm, target_rpm, delay_ms, ramp) > DWELL_TIME_STEP) {
 
-        if(spindle_get_ramp(spindle, rpm, target_rpm, delay_ms, &ramp) > DWELL_TIME_STEP) {
+            float delay = (float)ramp->delay / 1000.0f;
 
-            float delay = (float)ramp.delay / 1000.0f;
+            if(rpm == -1.0f) {
+                rpm = ramp->rpm;
+            }
 
-            if(ramp.rpm_delta > 0.0f) {
+            if(ramp->rpm_delta > 0.0f) {
                 if(spindle->param->state.on != state.on || state.ccw != spindle->param->state.ccw) {
                     spindle->param->state.on = state.on;
-                    spindle->set_state(spindle, state, (rpm += ramp.rpm_delta));
+                    spindle->set_state(spindle, state, (rpm += ramp->rpm_delta));
                 }
-                while(ok && (rpm + ramp.rpm_delta) < target_rpm) {
-                    spindle->update_pwm(spindle, spindle->get_pwm(spindle, rpm += ramp.rpm_delta));
+                while(ok && (rpm + ramp->rpm_delta) < target_rpm) {
+                    spindle->update_pwm(spindle, spindle->get_pwm(spindle, rpm += ramp->rpm_delta));
                     ok = delay_sec(delay, sys.suspend ? DelayMode_SysSuspend : DelayMode_Dwell);
                 }
-            } else while(ok && (rpm + ramp.rpm_delta) > target_rpm) {
-                spindle->update_pwm(spindle, spindle->get_pwm(spindle, rpm += ramp.rpm_delta));
+            } else while(ok && (rpm + ramp->rpm_delta) > target_rpm) {
+                spindle->update_pwm(spindle, spindle->get_pwm(spindle, rpm += ramp->rpm_delta));
                 ok = delay_sec(delay, sys.suspend ? DelayMode_SysSuspend : DelayMode_Dwell);
             }
-            ramp.end = hal.get_elapsed_ticks();
+
+            ramp->rpm = target_rpm;
+            ramp->end = hal.get_elapsed_ticks();
         }
     }
 
@@ -724,7 +805,7 @@ FLASHMEM static bool _spindle_set_state (spindle_ptrs_t *spindle, spindle_state_
         if(!state.on) { // Halt or set spindle direction and rpm.
             rpm = 0.0f;
             if(spindle->param->option.ramp_down)
-                spindle_ramp(spindle, spindle->param->state, spindle->param->rpm_overridden, 0.0f, settings.spindle.off_delay);
+                spindle_ramp(spindle, spindle->param->state, -1.0f, 0.0f, settings.spindle.off_delay);
             spindle->set_state(spindle, (spindle_state_t){0}, (spindle->param->rpm_overridden = 0.0f));
         } else {
             // NOTE: Assumes all calls to this function is when grblHAL is not moving or must remain off.
@@ -757,7 +838,7 @@ FLASHMEM static bool _spindle_set_state (spindle_ptrs_t *spindle, spindle_state_
 
 FLASHMEM bool spindle_set_state (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
 {
-    return _spindle_set_state(spindle, state, rpm, 0);
+    return state_get() == STATE_CHECK_MODE || _spindle_set_state(spindle, state, rpm, 0);
 }
 
 /*! \brief If the spindle supports at speed functionality it will wait
@@ -845,10 +926,16 @@ FLASHMEM bool spindle_restore (spindle_ptrs_t *spindle, spindle_state_t state, f
 {
     bool ok;
 
-    if(spindle->cap.laser) // When in laser mode, ignore spindle spin-up delay. Set to turn on laser when cycle starts.
-        ok = (sys.step_control.update_spindle_rpm = _spindle_set_state(spindle, state, 0.0f, 0));
-    else if(!(ok = spindle_check_state(spindle, state) && spindle->param->rpm == rpm))
+    if(!spindle->param->option.restore_rpm && spindle->cap.laser) { // When in laser mode, ignore spindle spin-up delay. Set to turn on laser when cycle starts.
+        if(!(ok = !settings.flags.disable_laser_during_hold && state.on && spindle_check_state(spindle, state)))
+            ok = (sys.step_control.update_spindle_rpm = _spindle_set_state(spindle, state, 0.0f, 0));
+    } else if(!(ok = !(spindle->param->option.restore_rpm || spindle->param->option.override_pending) && spindle_check_state(spindle, state) && spindle->param->rpm == rpm)) {
         ok = spindle_set_state_wait(spindle, state, rpm, delay_ms);
+        if(!spindle->param->option.override_pending)
+            spindle->param->option.restore_rpm = Off;
+    }
+
+    spindle->param->option.override_pending = Off;
 
     return ok;
 }
@@ -878,7 +965,7 @@ float spindle_set_rpm (spindle_ptrs_t *spindle, float rpm, override_t override_p
 FLASHMEM void spindle_all_off (bool reset)
 {
     spindle_ptrs_t *spindle;
-    uint_fast8_t spindle_num = N_SYS_SPINDLE;
+    uint_fast8_t spindle_num = N_ENA_SPINDLE;
 
     do {
         if((spindle = spindle_get(--spindle_num))) {
@@ -888,6 +975,7 @@ FLASHMEM void spindle_all_off (bool reset)
 
             spindle->param->rpm = spindle->param->rpm_overridden = 0.0f;
             spindle->param->state.value = 0;
+            spindle->param->option.restore_rpm = Off;
 #ifdef GRBL_ESP32
             spindle->esp32_off(spindle);
 #else
@@ -1105,7 +1193,7 @@ FLASHMEM static char *get_linear_piece (setting_id_t id)
     return buf;
 }
 
-#endif
+#endif // ENABLE_SPINDLE_LINEARIZATION
 
 FLASHMEM static status_code_t set_spindle_invert (setting_id_t id, uint_fast16_t int_value)
 {
@@ -1232,7 +1320,7 @@ FLASHMEM static bool has_pwm (const setting_detail_t *setting, uint_fast16_t off
 
 FLASHMEM static bool has_freq (const setting_detail_t *setting, uint_fast16_t offset)
 {
-    return spindle_cap.variable && !spindle_cap.cloned;
+    return spindle_cap.variable && !spindle_cap.clone;
 }
 
 FLASHMEM static bool has_ports (const setting_detail_t *setting, uint_fast16_t offset)
@@ -1240,12 +1328,14 @@ FLASHMEM static bool has_ports (const setting_detail_t *setting, uint_fast16_t o
     return ports_ok;
 }
 
+static char spindle_options[] = PWM_SPINDLE_OPTIONS;
+
 PROGMEM static const setting_detail_t spindle1_settings[] = {
     { Setting_Spindle_OnPort, Group_AuxPorts, "PWM2 spindle on port", NULL, Format_Decimal, "-#0", "0", max_dport, Setting_NonCoreFn, set_port, get_port, has_ports, { .reboot_required = On } },
     { Setting_Spindle_DirPort, Group_AuxPorts, "PWM2 spindle direction port", NULL, Format_Decimal, "-#0", "-1", max_dport, Setting_NonCoreFn, set_port, get_port, has_ports, { .reboot_required = On } },
     { Setting_SpindleInvertMask1, Group_Spindle, "PWM2 spindle signals invert", NULL, Format_Bitfield, spindle_signals, NULL, NULL, Setting_IsExtendedFn, set_spindle_invert, get_int, NULL, { .reboot_required = On } },
     { Setting_Spindle_PWMPort, Group_AuxPorts, "PWM2 spindle PWM port", NULL, Format_Decimal, "-#0", "0", max_aport, Setting_NonCoreFn, set_port, get_port, has_ports, { .reboot_required = On } },
-    { Setting_SpindlePWMOptions1, Group_Spindle, "PWM2 spindle options", NULL, Format_XBitfield, "Enable,RPM controls spindle enable signal,Disable laser mode capability,Enable ramping" PWM_SPINDLE_NO_DELAYS, NULL, NULL, Setting_IsExtendedFn, set_pwm_options, get_int, has_pwm },
+    { Setting_SpindlePWMOptions1, Group_Spindle, "PWM2 spindle options", NULL, Format_XBitfield, spindle_options, NULL, NULL, Setting_IsExtendedFn, set_pwm_options, get_int, has_pwm },
     { Setting_RpmMax1, Group_Spindle, "PWM2 spindle max speed", "RPM", Format_Decimal, "#####0.000", NULL, NULL, Setting_IsLegacy, &sp1_settings.cfg.rpm_max, NULL, has_pwm },
     { Setting_RpmMin1, Group_Spindle, "PWM2 spindle min speed", "RPM", Format_Decimal, "#####0.000", NULL, NULL, Setting_IsLegacy, &sp1_settings.cfg.rpm_min, NULL, has_pwm },
     { Setting_PWMFreq1, Group_Spindle, "PWM2 spindle PWM frequency", "Hz", Format_Decimal, "#####0", NULL, NULL, Setting_IsExtended, &sp1_settings.cfg.pwm_freq, NULL, has_freq },
@@ -1305,8 +1395,7 @@ FLASHMEM static void spindle1_settings_changed (settings_t *settings, settings_c
 
 FLASHMEM static void onSettingsChanged (settings_t *settings, settings_changed_flags_t changed)
 {
-    if(on_settings_changed)
-        on_settings_changed(settings, changed);
+    on_settings_changed(settings, changed);
 
     if(changed.spindle)
         spindle1_settings_changed(settings, changed);
@@ -1378,6 +1467,8 @@ FLASHMEM static void spindle1_settings_load (void)
     if((hal.nvs.memcpy_from_nvs((uint8_t *)&sp1_settings, nvs_address, sizeof(spindle1_pwm_settings_t), true) != NVS_TransferResult_OK))
         spindle1_settings_restore();
 
+    sp1_settings.cfg.at_speed_tolerance = settings.spindle.at_speed_tolerance;
+
 #if N_SPINDLE == 1
     sp1_settings.cfg.flags.ignore_delays = Off;
 #endif
@@ -1425,6 +1516,8 @@ FLASHMEM void spindle1_settings_register (spindle_cap_t cap, spindle1_settings_c
     spindle_state.ccw = cap.direction;
     spindle_state.pwm = cap.pwm_invert;
 
+    if(!cap.laser)
+        setting_remove_elements(Setting_SpindlePWMOptions1, PWM_SPINDLE_OPTIONS_MASK ^ 0b0100, true);
     setting_remove_elements(Setting_SpindleInvertMask1, spindle_state.mask, true);
 }
 
