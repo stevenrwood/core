@@ -422,6 +422,7 @@ FLASHMEM void ngc_flowctrl_init (void)
         grbl.on_gcode_comment = onGcodeComment;
     }
 
+    skip_sub = false;
     clear_subs(NULL);
     // Close any still-open named-subroutine file redirect before dropping this stack entry - a Reset
     // landing mid-O-call previously left hal.stream.read permanently stuck on the file reader
