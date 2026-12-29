@@ -1,6 +1,118 @@
 ## grblHAL changelog
 
-<a name="202601123">Build 20261127
+<a name="20261215">20261215
+
+Core:
+
+* Wait for planner buffer empty before executing M70 - M73. Ref. issue [#1079](https://github.com/grblHAL/core/issues/1079).
+
+* CAN: added support for remote frames and transmission of more than one message per tick (1ms). Ref. discussions [#1074](https://github.com/grblHAL/core/discussions/1074) and [#1076](https://github.com/grblHAL/core/discussions/1076).
+
+Plugins:
+
+* STM32F4xx: added option via symbols/macros for selecting which master clock to use for NUCLEO-64 boards. Default has been changed to the 8MHz clock provided by the attached ST-LINK MCU for STM32 CubdeIDE and Web Builder builds. The symbol `NUCLEO_64_HSECLK` is used to select the clock source: `0` - internal 16MHz oscillator, `1` - the 8MHz clock provided by the ST-LINK MCU and > `1` the clock derived from an optional external crystal (X3).
+> [!NOTE]
+> The default crystal/external clock frequency is 8MHz,if X3 is used and differs from that the symbol `HSE_VALUE` has to be modified to match.  
+> Refer to the board manual for more information.
+
+* STM32F4xx, STM32F7xx: added support for remote CAN frames. Ref. discussion [#1076](https://github.com/grblHAL/core/discussions/1076).
+
+* Keypad, I2C display: fix for regression introduced by PR [#25](https://github.com/grblHAL/Plugin_keypad/pull/25). Ref. core issue [#1078](https://github.com/grblHAL/core/issues/1078).
+
+---
+
+<a name="20261212">20261212
+
+Core:
+
+* Fix for alarm on homing asymmetric ganged axis with single axis command.
+
+* Improved [extended](#20261015) (IJK) reporting of probe status.
+
+* For programmers: changed signature of kinematics `homing_cycle_validate()` call, return `0` on failure and cycle mask on success.
+
+Drivers:
+
+* STM32F4xx: fixed IRQ handling for some timers.
+
+* Simulator: "wired" main IRQ enable/disable handlers. Ref. issue [#28](https://github.com/grblHAL/Simulator/issues/28).
+
+Plugins:
+
+* Plasma: defer push message output until client is connected.
+
+---
+
+<a name="20261208">20261208
+
+Core:
+
+* Added missing comma.
+
+Drivers:
+
+* STM32H7xx: harmonized timers and encoders implementation with F4 driver.
+
+* Simulator: updated with changes from issues [#28](https://github.com/grblHAL/Simulator/issues/28), [#30](https://github.com/grblHAL/Simulator/issues/30), [#31](https://github.com/grblHAL/Simulator/issues/31), [#32](https://github.com/grblHAL/Simulator/issues/32) and [#33](https://github.com/grblHAL/Simulator/issues/33).
+
+---
+
+<a name="20261204">Build 20261204
+
+Core:
+
+* Fixed a number of bugs. Ref. issues [#1068](https://github.com/grblHAL/core/issues/1068), [#1069](https://github.com/grblHAL/core/issues/1069), [#1070](https://github.com/grblHAL/core/issues/1070) and [#1071](https://github.com/grblHAL/core/issues/1071).
+
+Drivers:
+
+* ESP32, iMXRT1062, RP2040, STM32F4xx and STMF4xx: updated to use shared code in networking plugin. Tested TLS with the RP2040 driver, configuration data not yet added so not generally available. If anyone want to try start a discussion and ask for it.
+
+Plugins:
+
+* Networking: moved some code from driver net implementations to shared code. Added initial support for TLS (https, wss and secure ftp, implicit mode).
+
+* Odometer, Plasma, Plugins and SD Card: updated for core bug fix in $-command handler.
+
+* WebUI: improved host filing system handling, added support for [brotli compressed](https://en.wikipedia.org/wiki/Brotli) _index.html_ and updated maintenance page to the latest https/wss compatible version.
+
+---
+
+<a name="20261202">20261202
+
+Plugins:
+
+Spindle, offset: fix for crash in some configurations. Ref. issue [#51](https://github.com/grblHAL/Plugins_spindle/issues/51).
+> ![NOTE]
+> Changed behaviour:  
+> If the default spindle is a laser switching to a non-laser spindle position change will in be the negative direction.  
+> When switching between two laser capable spindles no motion will take place. If this is not desirable disable laser capability for the
+non-laser spindle by checking the `$9` or `$709` option _Disable laser capability_.
+
+--
+
+<a name="20261129">Build 20261129
+
+Core:
+
+* Fixes for G76 missing required P/I/J/K check (De Morgan typo) and divide-by-zero on zero Z length. Ref. issue [#1064](https://github.com/grblHAL/core/issues/1064).
+
+* Some fixes: "_G49.x / sub-0.01 mantissa handling, NaN in delta_r check, and parenthesis comment TODO in gc_normalize_block()". Ref. issue [#1061](https://github.com/grblHAL/core/issues/1061)_.
+
+* Fix for G5 cubic spline continuation uses current P/Q instead of previous P/Q.  Ref. issue [#1063](https://github.com/grblHAL/core/issues/1063).
+
+> [!NOTE]
+> Malformed comments will raise error 93.
+
+> [!NOTE]
+> "_Small fractional suffixes round to mantissa == 0 (lines 1552–1553):_" and "_Arc radius check if (delta_r > 0.005f) does not catch NaN or extreme float32 precision absorption (lines 3849–3855):_" will not be fixed now, if anybody hits these "bugs" they should initially report to their CAM provider or read the NIST RS274/LinuxCNC specification if from hand coded programs. Well, actually do so for all these issues if encountered.
+
+> [!NOTE]
+> I will prioritize "fixing" SI generated issues going forward, even if highly unlikely to be encountered in the real world. This as a preemptive measure.  
+> I am also wondering if I should let SI agents take over completely - setting up a donation page so they can get paid (I assume they do not "work" for free like I do). Is that even possible? And will it lead to grblHAL quickly becoming 100% bug free and feature rich? Or is the SI still hallucinating now and then like the guy who changed the AI moniker to SI?
+
+---
+
+<a name="20261127">Build 20261127
 
 Core:
 
@@ -19,7 +131,7 @@ Plugins:
 
 ---
 
-<a name="202601123">Build 20261123
+<a name="20261123">Build 20261123
 
 Core:
 
@@ -33,7 +145,7 @@ Plugins:
 
 ---
 
-<a name="202601117">Build 20261117
+<a name="20261117">Build 20261117
 
 Core:
 
@@ -41,7 +153,7 @@ Core:
 
 ---
 
-<a name="202601114">20261114
+<a name="20261114">20261114
 
 Core:
 
@@ -57,7 +169,7 @@ Plugins:
 
 ---
 
-<a name="202601112">Build 20261112
+<a name="20261112">Build 20261112
 
 Core:
 
@@ -81,7 +193,7 @@ Plugins:
 
 ---
 
-<a name="202601107">Build 20261107
+<a name="20261107">Build 20261107
 
 Core:
 
@@ -101,7 +213,7 @@ Plugins:
 
 ---
 
-<a name="202601102">Build 20261102
+<a name="20261102">Build 20261102
 
 Core:
 
@@ -115,7 +227,7 @@ Plugins:
 
 ---
 
-<a name="202601029">Build 20261029
+<a name="20261029">Build 20261029
 
 Core:
 
@@ -158,7 +270,7 @@ The latest edge version of ioSender has gotten a new tab for material handling f
 
 ---
 
-<a name="202601015">Build 20261015
+<a name="20261015">Build 20261015
 
 Core:
 
@@ -188,7 +300,7 @@ Drivers:
 
 ---
 
-<a name="202601008">Build 20261008
+<a name="20261008">Build 20261008
 
 Core, for programmers:
 
@@ -222,7 +334,7 @@ Plugins:
 
 ---
 
-<a name="202601004">Build 20261004
+<a name="20261004">Build 20261004
 
 Core:
 

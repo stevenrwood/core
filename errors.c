@@ -113,8 +113,9 @@ PROGMEM static const status_detail_t status_detail[] = {
 #if CUTTER_COMP_ENABLE
     { Status_GcodeCutterCompActive, "Cutter compensation is already active." },
     { Status_CutterCompConflict, "Command not allowed while cutter compensation is active." },
-    { Status_CutterCompInvalid, "Cutter compensation is not valid for current move." }
+    { Status_CutterCompInvalid, "Cutter compensation is not valid for current move." },
 #endif
+    { Status_GCodeBadComment, "Bad comment." },
 };
 
 static error_details_t details = {
